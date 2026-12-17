@@ -860,8 +860,8 @@ fn reindex_vault_filtered(
             }
         }
     }
-    let mut existing: HashMap<String, (String, i64, i64, String, i64, f32, Vec<u8>)> =
-        HashMap::new();
+    type ExistingDocMeta = (String, i64, i64, String, i64, f32, Vec<u8>);
+    let mut existing: HashMap<String, ExistingDocMeta> = HashMap::new();
     {
         let mut st = conn.prepare(
             "SELECT d.doc_id, d.sha256, d.access_count, d.last_access, COALESCE(v.model,''), COALESCE(v.dim,0), COALESCE(v.scale,1.0), v.vec_i8 FROM docs d LEFT JOIN doc_vectors v ON v.doc_id = d.doc_id",
@@ -1479,8 +1479,10 @@ impl RamEngine {
                                 if let Some(fb) = f32_blob {
                                     if fb.len() == du * 4 {
                                         let floats: Vec<f32> = fb
-                                            .chunks_exact(4)
-                                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                            .as_chunks::<4>()
+                                            .0
+                                            .iter()
+                                            .map(|c| f32::from_le_bytes(*c))
                                             .collect();
                                         f32_fallback.insert(s, floats);
                                     }
@@ -1957,6 +1959,7 @@ impl RamEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         root: &Path,
@@ -2352,8 +2355,8 @@ fn norm_i8(v: &[i8]) -> f32 {
         s3 += (v[base + 3] as i32) * (v[base + 3] as i32);
     }
     let mut sum = s0 + s1 + s2 + s3;
-    for i in (chunks * 4)..n {
-        sum += (v[i] as i32) * (v[i] as i32);
+    for &x in &v[(chunks * 4)..n] {
+        sum += (x as i32) * (x as i32);
     }
     (sum as f32).sqrt()
 }

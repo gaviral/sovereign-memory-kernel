@@ -1159,7 +1159,8 @@ impl OpsStore {
                 "SELECT seq, effect_id, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
             )
             .map_err(|e| e.to_string())?;
-        let rows: Vec<(i64, String, String, String, String, i64, String, String)> = st
+        type AuditWalRow = (i64, String, String, String, String, i64, String, String);
+        let rows: Vec<AuditWalRow> = st
             .query_map([], |r| {
                 Ok((
                     r.get(0)?,

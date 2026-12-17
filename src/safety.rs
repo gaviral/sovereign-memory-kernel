@@ -548,8 +548,8 @@ pub fn tail_lines(path: &Path, max_bytes: u64) -> Result<(Vec<String>, u64, u64,
     let bytes_read = total_read as u64;
     let text = String::from_utf8_lossy(&buf[..total_read]);
     let lines: Vec<String> = if truncated {
-        text.splitn(2, '\n')
-            .nth(1)
+        text.split_once('\n')
+            .map(|x| x.1)
             .unwrap_or("")
             .lines()
             .filter(|l| !l.is_empty())
@@ -905,7 +905,7 @@ pub fn is_valid_luhn_digits(digits: &[u8]) -> bool {
         let v = (d - b'0') as usize;
         sum += if i % 2 == 1 { DOUBLE[v] } else { v as u32 };
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 pub fn has_major_card_iin(d: &[u8]) -> bool {

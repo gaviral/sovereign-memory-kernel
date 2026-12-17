@@ -58,12 +58,15 @@ pub fn validate_embed_dimension(vec: &[i8], expected_dim: usize) -> Result<(), S
     Ok(())
 }
 
+pub type QuantizedBatch = (usize, Vec<(Vec<i8>, f32)>);
+pub type QuantizedF32Batch = (usize, Vec<(Vec<i8>, f32, Vec<f32>)>);
+
 pub fn embed_texts(
     texts: &[&str],
     mode: EmbedMode,
     model: &str,
     hash_dim: usize,
-) -> Result<(usize, Vec<(Vec<i8>, f32)>), String> {
+) -> Result<QuantizedBatch, String> {
     if texts.is_empty() {
         return Ok((hash_dim, Vec::new()));
     }
@@ -83,7 +86,7 @@ pub fn embed_texts_with_f32(
     mode: EmbedMode,
     model: &str,
     hash_dim: usize,
-) -> Result<(usize, Vec<(Vec<i8>, f32, Vec<f32>)>), String> {
+) -> Result<QuantizedF32Batch, String> {
     if texts.is_empty() {
         return Ok((hash_dim, Vec::new()));
     }

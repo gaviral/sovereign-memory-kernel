@@ -46,7 +46,7 @@ pub fn bitemporal_decision_query(
     let mut active = Vec::new();
     let mut superseded = Vec::new();
     for d in ledger {
-        let in_range = d.valid_from <= at_time && d.valid_to.map_or(true, |vt| vt > at_time);
+        let in_range = d.valid_from <= at_time && d.valid_to.is_none_or(|vt| vt > at_time);
         if in_range && d.superseded_by.is_none() {
             active.push(d.clone());
         } else {

@@ -169,7 +169,12 @@ fn cmd_capture(args: &[String]) -> Result<String, String> {
                 links: parsed.links,
             }],
         )?;
-        let _ = reindex_vault_files(&root, EmbedMode::Hash, "hash", &[cap.rel_path.clone()])?;
+        let _ = reindex_vault_files(
+            &root,
+            EmbedMode::Hash,
+            "hash",
+            std::slice::from_ref(&cap.rel_path),
+        )?;
         (Some(ev.seq), Some(ev.event_hash))
     } else {
         (None, None)
