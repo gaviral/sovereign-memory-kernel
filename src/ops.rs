@@ -672,6 +672,18 @@ pub struct TamperLocateResult {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct AuditReceiptRow {
+    pub seq: i64,
+    pub effect_id: String,
+    pub prev_state: String,
+    pub next_state: String,
+    pub actor: String,
+    pub ts: i64,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct VerifyRangeResult {
     pub verified: usize,
     pub first_broken_seq: Option<i64>,
@@ -1217,6 +1229,93 @@ impl OpsStore {
         })
     }
 
+    /// Verify the `effect_audit_log` hash chain and report the first broken sequence number if tampered.
+    pub fn verify_chain(&self) -> Result<TamperLocateResult, String> {
+        self.tamper_locate()
+    }
+
+    /// Return all hash-chained receipts from `effect_audit_log` ordered by sequence number.
+    pub fn list_audit_receipts(&self) -> Result<Vec<AuditReceiptRow>, String> {
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT seq, effect_id, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(AuditReceiptRow {
+                    seq: r.get(0)?,
+                    effect_id: r.get(1)?,
+                    prev_state: r.get(2)?,
+                    next_state: r.get(3)?,
+                    actor: r.get(4)?,
+                    ts: r.get(5)?,
+                    prev_hash: r.get(6)?,
+                    entry_hash: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Check active `no_hold_ledger` rules before executing an effect.
+    /// Returns `Some(DecisionRow)` when an active `HOLD`, `NO`, or `PAUSED` rule blocks execution.
+    pub fn check_hold_policy(
+        &self,
+        scope: &str,
+        irreversible: bool,
+    ) -> Result<Option<DecisionRow>, String> {
+        let active = self.list_decisions(false)?;
+        for row in active {
+            if matches!(row.status.as_str(), "HOLD" | "NO" | "PAUSED")
+                && (row.scope == scope || (irreversible && row.scope == "irreversible"))
+            {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Record a policy-allowed local reversible action as `Done` with a single audit receipt.
+    pub fn record_allowed_local_action(
+        &mut self,
+        effect_id: &str,
+        idem_key: &str,
+        action: &str,
+        args_json: &str,
+        actor: &str,
+    ) -> Result<String, String> {
+        reject_args_fenced_paths(args_json)?;
+        let scan = crate::safety::scan_privacy(args_json);
+        if scan.hard_blocked {
+            return Err(format!(
+                "privacy_hard_block: {}",
+                scan.block_reasons.join(",")
+            ));
+        }
+        if let Some(hold) = self.check_hold_policy("local", false)? {
+            return Err(format!(
+                "no_hold_blocked ({}): {} [{}]",
+                hold.status, hold.decision_id, hold.scope
+            ));
+        }
+        let now = now_unix_secs();
+        let sha = sha256_hex(args_json.as_bytes());
+        let tx = ImmediateTx::begin(&self.conn)?;
+        self.conn
+            .execute(
+                "INSERT INTO effect_queue(effect_id, idempotency_key, topic_action, state, irreversible, args_json, args_sha256, run_epoch, fencing_token, confirm_ms, created_at, updated_at)
+                 VALUES (?1,?2,?3,'Done',0,?4,?5,1,0,0,?6,?6)",
+                params![effect_id, idem_key, action, args_json, sha, now],
+            )
+            .map_err(|e| format!("record_allowed_local_action: {e}"))?;
+        append_audit_conn(&self.conn, effect_id, "NONE", "Done", actor, now)?;
+        tx.commit()?;
+        self.apply_policy(CommitPolicy::Immediate)?;
+        Ok(sha)
+    }
+
     pub fn verify_on_open(&self) -> Result<VerifyOnOpenResult, String> {
         self.verify_audit_chain()
             .map_err(|e| format!("verify_on_open: audit chain verification failed: {e}"))?;
@@ -1455,6 +1554,44 @@ mod ops_tests {
 
         assert!(ops.verify_on_open().unwrap().chain_verified);
         assert_eq!(ops.tamper_locate().unwrap().verified_prefix, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ops_hold_policy_local_read_and_verify_chain() {
+        let dir = std::env::temp_dir().join(format!("smk_ops_hold_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+        let mut ops = OpsStore::open(&ops_db_path(&dir)).unwrap();
+
+        assert!(ops.check_hold_policy("local", false).unwrap().is_none());
+        let ext_hold = ops.check_hold_policy("external", true).unwrap().unwrap();
+        assert_eq!(ext_hold.status, "HOLD");
+
+        ops.record_allowed_local_action(
+            "eff_local_1",
+            "idem_local_1",
+            "inbox.read_local",
+            r#"{"folder":"clinic_inbox","count":1}"#,
+            "inbox-agent",
+        )
+        .unwrap();
+
+        let pii_err = ops
+            .record_allowed_local_action(
+                "eff_local_pii",
+                "idem_local_pii",
+                "inbox.read_local",
+                r#"{"note":"phn 9876543218"}"#,
+                "inbox-agent",
+            )
+            .unwrap_err();
+        assert!(pii_err.contains("privacy_hard_block"));
+
+        let chain = ops.verify_chain().unwrap();
+        assert!(chain.intact);
+        assert_eq!(chain.total, 1);
+        assert_eq!(ops.list_audit_receipts().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

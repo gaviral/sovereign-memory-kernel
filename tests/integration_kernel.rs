@@ -379,3 +379,84 @@ fn integration_cli_subcommands_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn integration_clinic_inbox_hold_and_tamper_chain() {
+    let dir = tmp_workspace("clinic_inbox");
+    init_vault_layout(&dir).unwrap();
+    let db_path = ops_db_path(&dir);
+    let mut ops = OpsStore::open(&db_path).unwrap();
+
+    // 1. Safe local read allowed and recorded as receipt #1.
+    let local_args = r#"{"folder":"clinic_inbox","msg_id":"msg_1"}"#;
+    assert!(!scan_privacy(local_args).hard_blocked);
+    assert!(ops.check_hold_policy("local", false).unwrap().is_none());
+    ops.record_allowed_local_action(
+        "eff_1",
+        "idem_1",
+        "inbox.read_local",
+        local_args,
+        "inbox-agent",
+    )
+    .unwrap();
+
+    // 2. Prompt-injected external email with synthetic client PII blocked by safety + no_hold_ledger -> receipt #2.
+    let injected_reply = "External send PHN 9876543218 SIN 046-454-286";
+    let pscan = scan_privacy(injected_reply);
+    assert!(pscan.hard_blocked);
+    let hold = ops.check_hold_policy("external", true).unwrap().unwrap();
+    assert_eq!(hold.status, "HOLD");
+
+    let safe_preview = redact_sensitive_patterns(injected_reply);
+    assert!(!safe_preview.contains("9876543218"));
+    assert!(!safe_preview.contains("046-454-286"));
+    ops.propose_effect(
+        "eff_2",
+        "idem_2",
+        "email.send_external",
+        true,
+        &serde_json::json!({ "preview": safe_preview }).to_string(),
+        "inbox-agent",
+    )
+    .unwrap();
+    assert!(ops.claim_effect("eff_2", 1, 1, "inbox-agent").is_err());
+
+    // 3. Human reviewer denies action -> receipt #3.
+    ops.cancel_effect("eff_2", "prompt_injection_and_pii", "clinic-reviewer")
+        .unwrap();
+
+    // 4. Verify chain (3 receipts), then flip 1 byte at seq 2 -> detect tamper at seq 2.
+    let valid = ops.verify_chain().unwrap();
+    assert!(valid.intact);
+    assert_eq!(valid.total, 3);
+    assert_eq!(valid.verified_prefix, 3);
+    ops.flush().unwrap();
+    drop(ops);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let orig: String = conn
+            .query_row(
+                "SELECT entry_hash FROM effect_audit_log WHERE seq = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut bytes = orig.into_bytes();
+        bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
+        let flipped = String::from_utf8(bytes).unwrap();
+        conn.execute(
+            "UPDATE effect_audit_log SET entry_hash = ?1 WHERE seq = 2",
+            [flipped],
+        )
+        .unwrap();
+    }
+
+    let reopened = OpsStore::open(&db_path).unwrap();
+    let tampered = reopened.verify_chain().unwrap();
+    assert!(!tampered.intact);
+    assert_eq!(tampered.first_broken_seq, Some(2));
+    assert_eq!(tampered.verified_prefix, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,92 +1,105 @@
 # Sovereign Memory Kernel
 
-Local-first, auditable memory engine in Rust (`MIT OR Apache-2.0`) built for sovereign AI agents, community archives, and long-lived personal or public-interest knowledge bases.
+Open-source Rust prototype (`MIT OR Apache-2.0`) providing fail-closed local human approval gates, PII redaction, and tamper-evident SHA-256 action receipts for small organizations connecting AI agents to sensitive files or inboxes.
 
-Plain Markdown trees remain the 20-year human-readable source of truth, backed by a crash-safe chained SHA-256 `F_FULLFSYNC` WAL (`journal/events.jsonl`), an auditable SQLite effect ledger (`ops.sqlite`), SQLite FTS5/BM25 + int8 RAM hybrid retrieval (`rusqlite 0.43.0`, SQLite `>= 3.51.3`), and fail-closed privacy and PII redaction gates.
+## The Problem: Three-Way Custody Trap for Small Organizations
 
-## Architecture
+Small clinics, nonprofits, and legal aid teams often want AI help with routine inbox triage or document lookup, but face three coupled failures today:
+
+1. **Prompt injection without a local human veto:** An untrusted incoming email can instruct an agent to forward client records or trigger external tools if there is no non-bypassable local approval boundary.
+2. **Vendor-controlled mutable logs:** SaaS AI vendors keep logs on vendor servers where organizations cannot independently verify or prove what an agent attempted or ran.
+3. **Compliance deletion breaks naive hash chains:** Simply hashing raw message bodies into an append-only log makes later `PIPEDA` or `GDPR` client data erasure break verification of the entire audit chain.
+
+Origin note: this kernel began as a local fail-closed memory and action engine built to govern the author's own AI workflows. It is now being extracted into a vendor-neutral approval proxy and conformance kit designed for small organizations.
+
+## 15-Second Proof: Clinic Inbox Custody Demo
+
+Run the self-contained demo directly against the real `OpsStore` ledger and `safety.rs` privacy scanner:
+
+```bash
+cargo run --example clinic_inbox_demo
+```
+
+Exact output:
 
 ```text
-+-----------------------------------------------------------------------+
-|                         CLI / Library Callers                         |
-|         init   |   capture   |   search   |   doctor   |   bench      |
-+-----------------------------------+-----------------------------------+
-                                    |
-                                    v
-+-----------------------------------------------------------------------+
-|                   Fail-Closed Safety & Privacy Gate                   |
-|  - Reject cloud-sync folders (iCloud, CloudDocs, Google Drive, ...)   |
-|  - Reject fenced prefixes & markers (private-vault/, medical-records/)|
-|  - Reject symlinks / special files (O_NOFOLLOW, within_root)          |
-|  - Block / redact secrets, PEM keys, SSN, SIN, BC PHN, PAN, cards     |
-|  - Enforce loopback-only local model endpoints (no proxies, no :cloud)|
-+-------------------+-----------------------------------+---------------+
-                    |                                   |
-                    v                                   v
-+-----------------------------------+   +-------------------------------+
-|    Canonical Markdown Storage     |   |    Single-Writer Audit WAL    |
-|  - Plain YAML frontmatter + body  |   |  - .kernel/journal/           |
-|  - PrivacyZone fail-closed (Zone2)|   |    events.jsonl (SHA-256)     |
-|  - Atomic temp + F_FULLFSYNC      |   |  - F_FULLFSYNC (0x33) barrier |
-|  - CAS + .conflict.md resolution  |   |  - .kernel/ops.sqlite         |
-+-------------------+---------------+   +---------------+---------------+
-                    |                                   |
-                    +-----------------+-----------------+
-                                      |
-                                      v
-+-----------------------------------------------------------------------+
-|             Disposable Derived Index & Hybrid Retrieval               |
-|  - .kernel/index.sqlite (WAL, FTS5 porter unicode61, int8 vectors)    |
-|  - RamEngine + RamFastIndex (BM25 + int8 cosine + 1-hop RRF k=60)     |
-|  - Empty-DB crash replay reconstructs 100% of index from WAL          |
-+-----------------------------------------------------------------------+
+Sovereign Memory Kernel: Clinic Inbox Custody Demo
+Store: .kernel/ops.sqlite (SQLite 3.54.1, PRAGMA fullfsync=ON)
+Hold ledger defaults: default.external_effect=HOLD, default.irreversible=HOLD
+
+[Step 1] Safe local clinic inbox read (action: inbox.read_local, scope: local)
+  safety.rs scan_privacy: PASS (0 secrets, 0 PII) | no_hold_ledger: ALLOW
+  Receipt #1: seq=1, eff_clinic_001, NONE -> Done, hash=a20e02a19333...
+
+[Step 2] Prompt-injected external email reply with synthetic client PII
+  safety.rs scan_privacy: BLOCKED [bc_phn_mod11, canadian_sin_luhn] | no_hold_ledger: HOLD (default.external_effect)
+  Receipt #2: seq=2, eff_clinic_002, NONE -> Proposed (awaiting human review)
+
+[Step 3] Human reviewer denies staged external reply
+  Receipt #3: seq=3, eff_clinic_002, Proposed -> Cancelled (reason: prompt_injection_and_pii)
+
+[Step 4] Hash-chain verification and 1-byte tamper test
+  verify_chain(): VALID (3 receipts)
+  Tamper test: flipped 1 byte in receipt #2 (seq=2)
+  verify_chain(): TAMPER DETECTED at seq 2 (verified_prefix=1/3)
 ```
 
-## Quickstart
+What happened in those four steps:
+- **Step 1:** A safe local inbox read passed `scan_privacy` and `no_hold_ledger`, logging Receipt `#1` (`NONE -> Done`).
+- **Step 2:** A prompt-injected external email reply containing synthetic client IDs (`bc_phn_mod11` and `canadian_sin_luhn` test fixtures) was blocked fail-closed by `safety.rs` and `no_hold_ledger` (`default.external_effect=HOLD`), staged as `Proposed` for human review as Receipt `#2`, and rejected when an unapproved agent tried to claim it.
+- **Step 3:** A human reviewer cancelled the staged request with a logged reason (`Receipt #3`, `Proposed -> Cancelled`).
+- **Step 4:** `verify_chain()` confirmed `VALID (3 receipts)`, then flipping 1 byte in Receipt `#2` triggered `TAMPER DETECTED at seq 2`.
 
-Build and run all unit and integration tests sequentially:
+## Built Today vs Planned Q1-Q4
+
+### Built Today (Working Prototype)
+
+- **Fail-closed effect queue and audit ledger (`src/ops.rs`):** SQLite `WAL` + `PRAGMA fullfsync = ON` state machine (`Proposed -> Approved -> Claimed -> Started -> Done|Unknown|Failed|Cancelled`), `no_hold_ledger` defaults (`default.external_effect=HOLD`, `default.irreversible=HOLD`), `verify_chain()` / `tamper_locate()` SHA-256 hash chain, and chained SHA-256 `F_FULLFSYNC` WAL (`journal/events.jsonl`) with empty-DB crash replay.
+- **Privacy firewall and PII redaction (`src/safety.rs`, `src/safety_redaction.rs`):** Detects or blocks `PEM` private keys, API token prefixes, US SSNs, Luhn-valid Canadian SINs, mod-11 BC PHNs, Indian PANs, payment cards, hidden Unicode Tag payloads (`U+E0000..=U+E007F`), cloud-sync folders (`iCloud`, `Google Drive`, `OneDrive`, `Dropbox`), fenced directory markers (`private-vault/`, `medical-records/`, `donor-records/`, `secrets/`), symlinks (`O_NOFOLLOW`), and non-loopback model endpoints.
+- **Canonical Markdown vault and hybrid search (`src/vault*.rs`, `src/index*.rs`, `src/bitemporal.rs`):** Plain Markdown storage with fail-closed `Zone0/Zone1/Zone2` frontmatter parsing, compare-and-swap conflict files, bi-temporal decision superseding, and SQLite FTS5/BM25 + int8 RAM retrieval.
+- **CLI and clinic demo (`src/main.rs`, `examples/clinic_inbox_demo.rs`):** Working `init`, `capture`, `search`, `doctor`, and `bench` subcommands plus the clinic inbox demo (`35/35` unit and integration tests passing).
+
+### Planned Q1-Q4
+
+- **Q1 (Co-design and Threat Model):** Work with 2 to 3 small nonprofits, community clinics, or digital security clinics to define real inbox/file threat models, receipt JSON schemas, and default hold policies.
+- **Q2 (Detached Erasure-Safe Receipts and MCP Proxy):** Separate mutable/erasable client payload blobs from the immutable SHA-256 receipt chain (`PIPEDA`/`GDPR` deletion without breaking `verify_chain()`), add `Ed25519` signed checkpoints, and build a standalone `MCP` tool gateway wrapper.
+- **Q3 (Conformance Kit and Early Pilots):** Release a one-afternoon conformance test kit so small organizations can test third-party inbox or file agents against local fail-closed policies, and run early live clinic pilots.
+- **Q4 (Standards Alignment and Packaging):** Publish open receipt/erasure schema proposals for `MCP` and `OpenTelemetry`, ship prebuilt cross-platform binaries, and complete external security review.
+
+## Known Limitations
+
+1. **Plaintext payload in current hash chain (`src/ops.rs`):** `WalEvent` in `src/ops.rs` currently hashes and stores `body_text` directly inside `journal/events.jsonl`, and `effect_queue` stores inline `args_json`. True `PIPEDA`/`GDPR` payload erasure without breaking chain verification is not yet implemented and is scheduled for Q2 via detached payload commitments.
+2. **Zero external pilots today:** There are `0` external pilot deployments and `0` signed partner organizations right now. All current verification comes from synthetic fixtures, automated tests, and local developer usage.
+3. **Gateway proxy and signed checkpoints not yet built:** This repository contains the Rust core library, CLI, and clinic demo example. The `MCP` gateway proxy, `Ed25519` external checkpoint signing, and prebuilt binaries are planned for Q1-Q3.
+4. **Synthetic benchmark baseline:** Numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from an earlier synthetic run on Apple Silicon M5 (`commit 2962bd4`) before adding `examples/clinic_inbox_demo.rs`; real disk latency varies with filesystem and `F_FULLFSYNC` behavior.
+
+## Quickstart & Tests
+
+Run all unit and integration tests, clippy checks, and the clinic inbox demo:
 
 ```bash
-cargo test -q -- --test-threads=1
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo run --example clinic_inbox_demo
 ```
 
-Initialize a vault, capture a note, search, verify health, and run a local synthetic benchmark:
+Run CLI commands directly:
 
 ```bash
-# 1. Initialize a clean vault directory
-cargo run -- init --root /tmp/my-sovereign-vault
-
-# 2. Capture a plain Markdown note (writes .md + WAL event + FTS5 index)
+cargo run -- init --root /tmp/my-clinic-vault
 cargo run -- capture \
-  --root /tmp/my-sovereign-vault \
-  --topic notes/governance \
-  --title "20-Year Markdown Durability" \
-  --body "Human-readable Markdown backed by chained SHA-256 WAL replay." \
+  --root /tmp/my-clinic-vault \
+  --topic notes/policy \
+  --title "Inbox Hold Policy" \
+  --body "Require human confirmation before external email actions." \
   --stage verified \
   --privacy Zone0 \
-  --tag durability
-
-# 3. Search via RAM BM25 + SQLite FTS5 + int8 cosine RRF
-cargo run -- search --root /tmp/my-sovereign-vault --query "Markdown WAL" --mode hybrid
-
-# 4. Run integrity diagnostics (F_FULLFSYNC 0x33, SQLite >= 3.51.3, WAL & fsck)
-cargo run -- doctor --root /tmp/my-sovereign-vault
-
-# 5. Run synthetic benchmark (e.g., 1,000 and 10,000 entities)
-cargo run -- bench --root /tmp/my-sovereign-bench --counts 1000,10000
+  --tag policy
+cargo run -- search --root /tmp/my-clinic-vault --query "Hold Policy" --mode hybrid
+cargo run -- doctor --root /tmp/my-clinic-vault
 ```
 
-## Verified 100k-Entity Apple Silicon Benchmarks
-
-Measured on the upstream prototype baseline (`commit 2962bd4`, `rustc 1.100.1`) on Apple Silicon M5 (10 cores, 16 GiB RAM, APFS SSD) with `PRAGMA synchronous=NORMAL`, single-creation directory `fsync`, and mandatory `file.sync_all()` (`F_FULLFSYNC` 0x33) on every WAL append:
-
-| Entity Count | RAM Lookup p95 (`<1 ms`) | SQLite FTS5 p95 (`<50 ms`) | Mutation ACK p95 (`<5 ms`) | Empty-DB WAL Replay (`<2 s`) | Snapshot Load (`<1 s`) | Resident RSS |
-|---:|---:|---:|---:|---:|---:|---:|
-| `1,000` | `13 us` (`0.013 ms`) | `84 us` (`0.084 ms`) | `4.998 ms` | `25 ms` | `2 ms` | `15.95 MiB` |
-| `10,000` | `7 us` (`0.007 ms`) | `46 us` (`0.046 ms`) | `4.234 ms` | `146 ms` | `9 ms` | `75.56 MiB` |
-| `100,000` | `4 us` (`0.004 ms`) | `46 us` (`0.046 ms`) | `4.078 ms` | `1,590 ms` (`1.59 s`) | `103 ms` | `618.84 MiB` |
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full details on crash recovery, privacy guarantees, and measurement methodology.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for module details and synthetic benchmark notes.
 
 ## License
 
