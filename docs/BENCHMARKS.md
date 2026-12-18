@@ -1,6 +1,6 @@
 # Benchmarks
 
-## Upstream Baseline Reference (Apple Silicon M5, Commit `2962bd4`)
+## Earlier Local Development Snapshot (Apple Silicon M5)
 
 - **Hardware:** Apple Silicon M5 (10 cores, 16 GiB RAM, APFS SSD)
 - **Toolchain:** `rustc 1.100.1`, release build (`cargo build --frozen --release`)

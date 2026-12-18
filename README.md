@@ -2,7 +2,7 @@
 
 Open-source Rust prototype (`MIT OR Apache-2.0`) providing fail-closed local human approval gates, PII redaction, and tamper-evident SHA-256 action receipts for small organizations connecting AI agents to sensitive files or inboxes.
 
-## The Problem: Three-Way Custody Trap for Small Organizations
+## The Problem: Three Coupled AI Custody Failures for Small Organizations
 
 Small clinics, nonprofits, and legal aid teams often want AI help with routine inbox triage or document lookup, but face three coupled failures today:
 
@@ -20,7 +20,7 @@ Run the self-contained demo directly against the real `OpsStore` ledger and `saf
 cargo run --example clinic_inbox_demo
 ```
 
-Exact output:
+Example output (receipt hash changes each run because it includes a Unix-seconds timestamp):
 
 ```text
 Sovereign Memory Kernel: Clinic Inbox Custody Demo
@@ -71,7 +71,7 @@ What happened in those four steps:
 1. **Plaintext payload in current hash chain (`src/ops.rs`):** `WalEvent` in `src/ops.rs` currently hashes and stores `body_text` directly inside `journal/events.jsonl`, and `effect_queue` stores inline `args_json`. True `PIPEDA`/`GDPR` payload erasure without breaking chain verification is not yet implemented and is scheduled for Q2 via detached payload commitments.
 2. **Zero external pilots today:** There are `0` external pilot deployments and `0` signed partner organizations right now. All current verification comes from synthetic fixtures, automated tests, and local developer usage.
 3. **Gateway proxy and signed checkpoints not yet built:** This repository contains the Rust core library, CLI, and clinic demo example. The `MCP` gateway proxy, `Ed25519` external checkpoint signing, and prebuilt binaries are planned for Q1-Q3.
-4. **Synthetic benchmark baseline:** Numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from an earlier synthetic run on Apple Silicon M5 (`commit 2962bd4`) before adding `examples/clinic_inbox_demo.rs`; real disk latency varies with filesystem and `F_FULLFSYNC` behavior.
+4. **Synthetic benchmark baseline:** Numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from an earlier local development snapshot on Apple Silicon M5 before adding `examples/clinic_inbox_demo.rs`; real disk latency varies with filesystem and `F_FULLFSYNC` behavior.
 
 ## Quickstart & Tests
 
