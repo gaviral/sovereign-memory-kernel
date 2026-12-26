@@ -7,8 +7,8 @@ use sovereign_memory_kernel::bitemporal::{
 use sovereign_memory_kernel::embed::EmbedMode;
 use sovereign_memory_kernel::index::{reindex_vault, RamEngine};
 use sovereign_memory_kernel::ops::{
-    append_wal_events, journal_file_path, ops_db_path, replay_wal_to_index, verify_wal_journal,
-    OpsStore, WalWriteItem,
+    append_wal_events, erase_wal_payload, journal_file_path, ops_db_path, replay_wal_to_index,
+    verify_wal_journal, wal_blobs_db_path, OpsStore, WalWriteItem,
 };
 use sovereign_memory_kernel::safety::{
     reject_cloud_sync_path, reject_fenced_path, scan_privacy, verify_ollama_local_with_env,
@@ -457,6 +457,89 @@ fn integration_clinic_inbox_hold_and_tamper_chain() {
     assert!(!tampered.intact);
     assert_eq!(tampered.first_broken_seq, Some(2));
     assert_eq!(tampered.verified_prefix, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn integration_erasure_safe_wal_and_bound_effect_receipts() {
+    let dir = tmp_workspace("erasure_and_binding");
+    init_vault_layout(&dir).unwrap();
+
+    let marker = "ERASE_ME_INTEGRATION_CLIENT_DATA_778899";
+    let items = vec![
+        WalWriteItem {
+            op: "upsert".into(),
+            doc_id: "pub_doc".into(),
+            rel_path: "notes/public.md".into(),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: "Clinic Hours".into(),
+            stage: "canonical".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: "Open Monday through Friday for community visits.".into(),
+            tags: vec!["hours".into()],
+            links: vec![],
+        },
+        WalWriteItem {
+            op: "upsert".into(),
+            doc_id: "client_doc".into(),
+            rel_path: "notes/client_temp.md".into(),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: "Temporary Client Note".into(),
+            stage: "verified".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: marker.into(),
+            tags: vec!["client".into()],
+            links: vec![],
+        },
+    ];
+    append_wal_events(&dir, &items).unwrap();
+
+    // Verify zero plaintext body written into append-only events.jsonl.
+    let wal_text = fs::read_to_string(journal_file_path(&dir)).unwrap();
+    assert!(!wal_text.contains(marker));
+
+    // Erase client_doc payload at seq 2 -> verify chain stays intact and replay drops erased doc.
+    erase_wal_payload(&dir, 2, "client_pipeda_erasure", "clinic-admin").unwrap();
+    let vrep = verify_wal_journal(&dir).unwrap();
+    assert!(vrep.intact);
+    assert_eq!(vrep.entries, 3);
+    assert_eq!(vrep.erased_payloads, 1);
+
+    let blobs_raw = fs::read(wal_blobs_db_path(&dir)).unwrap();
+    assert!(!String::from_utf8_lossy(&blobs_raw).contains(marker));
+
+    let rrep = replay_wal_to_index(&dir).unwrap();
+    assert_eq!(rrep.events_replayed, 3);
+    assert_eq!(rrep.docs_indexed, 1);
+
+    // OpsStore: erase cancelled effect args and verify audit chain stays intact.
+    let db_path = ops_db_path(&dir);
+    let mut ops = OpsStore::open(&db_path).unwrap();
+    ops.propose_effect(
+        "eff_int_1",
+        "idem_int_1",
+        "email.send_external",
+        true,
+        &format!(r#"{{"draft":"{marker}"}}"#),
+        "inbox-agent",
+    )
+    .unwrap();
+    ops.cancel_effect("eff_int_1", "denied_by_reviewer", "clinic-reviewer")
+        .unwrap();
+    ops.erase_effect_args("eff_int_1", "client_pipeda_erasure", "clinic-admin")
+        .unwrap();
+
+    let receipts = ops.list_audit_receipts().unwrap();
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[0].topic_action, "email.send_external");
+    assert!(!receipts[0].args_sha256.is_empty());
+    assert!(ops.verify_chain().unwrap().intact);
+    assert!(ops.verify_on_open().unwrap().chain_verified);
 
     let _ = fs::remove_dir_all(&dir);
 }

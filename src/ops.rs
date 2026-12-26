@@ -3,12 +3,14 @@
 
 use crate::safety::{
     check_sqlite_version, fullfsync_file, now_iso8601, now_unix_secs, reject_cloud_sync_path,
-    reject_fenced_path, reject_special_file, sha256_hex, FENCED_PREFIXES,
+    reject_fenced_path, reject_special_file, FENCED_PREFIXES,
 };
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub fn ops_db_path(root: &Path) -> PathBuf {
@@ -23,9 +25,169 @@ pub fn journal_file_path(root: &Path) -> PathBuf {
     journal_dir_path(root).join("events.jsonl")
 }
 
+pub fn wal_blobs_db_path(root: &Path) -> PathBuf {
+    journal_dir_path(root).join("blobs.sqlite")
+}
+
+pub fn wal_lock_path(root: &Path) -> PathBuf {
+    root.join(".kernel").join("locks").join("wal.lock")
+}
+
 pub const WAL_SIZE_WARN_BYTES: u64 = 10 * 1024 * 1024;
 pub const DOTKERNEL_STATE_SUBDIRS: &[&str] = &["journal", "state", "cache", "locks"];
 const BATCH_WINDOW_MS: i64 = 15;
+const AUDIT_HASH_DOMAIN: &str = "smk.audit.v2";
+const WAL_HASH_DOMAIN: &str = "smk.wal.v2";
+const BODY_COMMITMENT_DOMAIN: &str = "smk.body_commitment.v1";
+const PAYLOAD_COMMITMENT_DOMAIN: &str = "smk.payload.v2";
+const ERASURE_COMMITMENT_DOMAIN: &str = "smk.erase.v2";
+const ARGS_COMMITMENT_DOMAIN: &str = "smk.args_commitment.v1";
+const ERASE_WAL_OP: &str = "erase_payload";
+const ARGS_ERASED_AUDIT_STATE: &str = "ArgsErased";
+
+fn write_lp_field(hasher: &mut Sha256, field: &str) {
+    hasher.update(field.len().to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(field.as_bytes());
+    hasher.update(b"\n");
+}
+
+fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
+    let slice = bytes.as_ref();
+    let mut out = String::with_capacity(slice.len() * 2);
+    for b in slice {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn generate_salt_hex() -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    #[cfg(unix)]
+    {
+        let mut f = File::open("/dev/urandom")
+            .map_err(|e| format!("open /dev/urandom for commitment salt: {e}"))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("read /dev/urandom for commitment salt: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        return Err("secure OS randomness unavailable on non-unix target".into());
+    }
+    if buf.iter().all(|&b| b == 0) {
+        return Err("commitment salt RNG returned all zeros".into());
+    }
+    Ok(hex_digest(buf))
+}
+
+fn reject_non_regular_if_exists(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("lstat {} failed: {e}", path.display())),
+        Ok(meta) => {
+            reject_special_file(path)?;
+            if !meta.file_type().is_file() {
+                return Err(format!("non_regular_file_refused: {}", path.display()));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn reject_sqlite_sidecars(db_path: &Path) -> Result<(), String> {
+    reject_non_regular_if_exists(db_path)?;
+    let base = db_path.as_os_str().to_string_lossy();
+    reject_non_regular_if_exists(Path::new(&format!("{base}-wal")))?;
+    reject_non_regular_if_exists(Path::new(&format!("{base}-shm")))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_mode_0600(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn enforce_mode_0600(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn flock_fd(file: &File, op: libc::c_int) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("flock failed: {err}"));
+    }
+}
+
+struct WalLockGuard {
+    file: File,
+}
+
+impl WalLockGuard {
+    fn exclusive(root: &Path) -> Result<Self, String> {
+        reject_cloud_sync_path(root)?;
+        reject_fenced_path(root)?;
+        let lpath = wal_lock_path(root);
+        if let Some(parent) = lpath.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        reject_non_regular_if_exists(&lpath)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        let file = opts
+            .open(&lpath)
+            .map_err(|e| format!("open wal lock {}: {e}", lpath.display()))?;
+        enforce_mode_0600(&lpath)?;
+        #[cfg(unix)]
+        flock_fd(&file, libc::LOCK_EX)?;
+        Ok(Self { file })
+    }
+
+    fn shared_if_present(root: &Path) -> Result<Option<Self>, String> {
+        reject_cloud_sync_path(root)?;
+        reject_fenced_path(root)?;
+        let lpath = wal_lock_path(root);
+        match fs::symlink_metadata(&lpath) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("lstat wal lock {}: {e}", lpath.display())),
+            Ok(_) => {}
+        }
+        reject_non_regular_if_exists(&lpath)?;
+        let file = open_readonly_nofollow(&lpath)?;
+        #[cfg(unix)]
+        flock_fd(&file, libc::LOCK_SH)?;
+        Ok(Some(Self { file }))
+    }
+}
+
+impl Drop for WalLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
 
 /// RAII immediate SQLite transaction guard that rolls back on drop unless committed.
 struct ImmediateTx<'a> {
@@ -61,6 +223,8 @@ impl Drop for ImmediateTx<'_> {
 }
 
 /// Chained SHA-256 journal event written append-only before SQLite projection updates.
+/// Detached payloads are stored outside `events.jsonl` in `blobs.sqlite` with a 256-bit random
+/// salt so `PIPEDA`/`GDPR` payload erasure never breaks hash-chain verification.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WalEvent {
     pub seq: u64,
@@ -75,11 +239,59 @@ pub struct WalEvent {
     pub trust: String,
     pub privacy_class: String,
     pub body_text: String,
+    #[serde(default)]
+    pub body_commitment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_blob_id: Option<String>,
+    #[serde(default)]
+    pub payload_erased: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased_target_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased_blob_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erasure_reason: Option<String>,
     pub tags: Vec<String>,
     pub links: Vec<(String, String)>,
     pub payload_sha256: String,
     pub prev_hash: String,
     pub event_hash: String,
+}
+
+pub fn compute_body_commitment(salt_hex: &str, body_text: &str) -> String {
+    let mut hasher = Sha256::new();
+    write_lp_field(&mut hasher, BODY_COMMITMENT_DOMAIN);
+    write_lp_field(&mut hasher, salt_hex);
+    write_lp_field(&mut hasher, body_text);
+    hex_digest(hasher.finalize())
+}
+
+pub fn compute_payload_commitment(
+    title: &str,
+    privacy_class: &str,
+    body_commitment: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    write_lp_field(&mut hasher, PAYLOAD_COMMITMENT_DOMAIN);
+    write_lp_field(&mut hasher, title);
+    write_lp_field(&mut hasher, privacy_class);
+    write_lp_field(&mut hasher, body_commitment);
+    hex_digest(hasher.finalize())
+}
+
+pub fn compute_erasure_payload_commitment(
+    target_seq: u64,
+    erased_blob_id: &str,
+    body_commitment: &str,
+    erasure_reason: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    write_lp_field(&mut hasher, ERASURE_COMMITMENT_DOMAIN);
+    write_lp_field(&mut hasher, &target_seq.to_string());
+    write_lp_field(&mut hasher, erased_blob_id);
+    write_lp_field(&mut hasher, body_commitment);
+    write_lp_field(&mut hasher, erasure_reason);
+    hex_digest(hasher.finalize())
 }
 
 pub fn compute_wal_event_hash(
@@ -90,7 +302,15 @@ pub fn compute_wal_event_hash(
     rel_path: &str,
     payload_sha256: &str,
 ) -> String {
-    sha256_hex(format!("{prev_hash}|{seq}|{op}|{doc_id}|{rel_path}|{payload_sha256}").as_bytes())
+    let mut hasher = Sha256::new();
+    write_lp_field(&mut hasher, WAL_HASH_DOMAIN);
+    write_lp_field(&mut hasher, prev_hash);
+    write_lp_field(&mut hasher, &seq.to_string());
+    write_lp_field(&mut hasher, op);
+    write_lp_field(&mut hasher, doc_id);
+    write_lp_field(&mut hasher, rel_path);
+    write_lp_field(&mut hasher, payload_sha256);
+    hex_digest(hasher.finalize())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,6 +319,7 @@ pub struct WalVerifyReport {
     pub last_seq: u64,
     pub head_hash: String,
     pub intact: bool,
+    pub erased_payloads: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_broken_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,27 +351,158 @@ pub struct WalWriteItem {
     pub links: Vec<(String, String)>,
 }
 
-/// Verify the append-only chained SHA-256 WAL journal at `<root>/.kernel/journal/events.jsonl`.
-pub fn verify_wal_journal(root: &Path) -> Result<WalVerifyReport, String> {
+#[derive(Clone, Debug)]
+struct DetachedBlobRow {
+    salt_hex: String,
+    body_text: String,
+}
+
+fn is_valid_blob_id(blob_id: &str) -> bool {
+    !blob_id.is_empty()
+        && blob_id.len() <= 128
+        && blob_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn open_wal_blobs_db_rw(root: &Path) -> Result<Connection, String> {
     reject_cloud_sync_path(root)?;
-    let path = journal_file_path(root);
-    if !path.exists() {
-        return Ok(WalVerifyReport {
-            entries: 0,
-            last_seq: 0,
-            head_hash: "GENESIS".into(),
-            intact: true,
-            first_broken_seq: None,
-            error: None,
-        });
+    reject_fenced_path(root)?;
+    let jdir = journal_dir_path(root);
+    fs::create_dir_all(&jdir).map_err(|e| format!("mkdir {}: {e}", jdir.display()))?;
+    let bpath = wal_blobs_db_path(root);
+    reject_sqlite_sidecars(&bpath)?;
+    let conn = Connection::open(&bpath)
+        .map_err(|e| format!("open wal blobs db {}: {e}", bpath.display()))?;
+    let _ = check_sqlite_version(&conn)?;
+    enforce_mode_0600(&bpath)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = DELETE;
+         PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
+         PRAGMA secure_delete = ON;
+         PRAGMA busy_timeout = 5000;
+         CREATE TABLE IF NOT EXISTS wal_payload_blobs (
+             blob_id TEXT PRIMARY KEY,
+             seq INTEGER NOT NULL UNIQUE,
+             salt_hex TEXT NOT NULL,
+             body_text TEXT NOT NULL,
+             body_commitment TEXT NOT NULL
+         );",
+    )
+    .map_err(|e| format!("init wal blobs schema: {e}"))?;
+    let fsync_on: i64 = conn
+        .query_row("PRAGMA fullfsync", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if fsync_on != 1 {
+        return Err(format!("wal blobs PRAGMA fullfsync != 1 (got {fsync_on})"));
     }
-    reject_special_file(&path)?;
+    Ok(conn)
+}
+
+fn load_wal_blobs_readonly(root: &Path) -> Result<HashMap<String, DetachedBlobRow>, String> {
+    let bpath = wal_blobs_db_path(root);
+    reject_sqlite_sidecars(&bpath)?;
+    match fs::symlink_metadata(&bpath) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("lstat wal blobs db {}: {e}", bpath.display())),
+        Ok(_) => {}
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&bpath, flags)
+        .map_err(|e| format!("open wal blobs db ro: {e}"))?;
+    let mut st = conn
+        .prepare("SELECT blob_id, salt_hex, body_text FROM wal_payload_blobs")
+        .map_err(|e| format!("prepare wal blobs query: {e}"))?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                DetachedBlobRow {
+                    salt_hex: r.get(1)?,
+                    body_text: r.get(2)?,
+                },
+            ))
+        })
+        .map_err(|e| format!("query wal blobs: {e}"))?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (id, blob) = row.map_err(|e| format!("read wal blob row: {e}"))?;
+        map.insert(id, blob);
+    }
+    Ok(map)
+}
+
+struct VerifiedWalLoad {
+    report: WalVerifyReport,
+    events: Vec<WalEvent>,
+    erased_seqs: HashSet<u64>,
+    blobs: HashMap<String, DetachedBlobRow>,
+}
+
+fn broken_wal_load(
+    entries: usize,
+    last_seq: u64,
+    head_hash: String,
+    erased_seqs: HashSet<u64>,
+    first_broken_seq: u64,
+    error: String,
+) -> VerifiedWalLoad {
+    let erased_payloads = erased_seqs.len();
+    VerifiedWalLoad {
+        report: WalVerifyReport {
+            entries,
+            last_seq,
+            head_hash,
+            intact: false,
+            erased_payloads,
+            first_broken_seq: Some(first_broken_seq),
+            error: Some(error),
+        },
+        events: Vec::new(),
+        erased_seqs,
+        blobs: HashMap::new(),
+    }
+}
+
+fn verify_and_load_wal_unlocked(root: &Path) -> Result<VerifiedWalLoad, String> {
+    reject_cloud_sync_path(root)?;
+    reject_fenced_path(root)?;
+    let path = journal_file_path(root);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VerifiedWalLoad {
+                report: WalVerifyReport {
+                    entries: 0,
+                    last_seq: 0,
+                    head_hash: "GENESIS".into(),
+                    intact: true,
+                    erased_payloads: 0,
+                    first_broken_seq: None,
+                    error: None,
+                },
+                events: Vec::new(),
+                erased_seqs: HashSet::new(),
+                blobs: HashMap::new(),
+            });
+        }
+        Err(e) => return Err(format!("lstat wal {}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    reject_non_regular_if_exists(&path)?;
     let file = open_readonly_nofollow(&path)?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut line = String::new();
     let mut expected_prev = "GENESIS".to_string();
     let mut expected_seq = 1u64;
     let mut entries = 0usize;
+    let mut events = Vec::new();
+    let mut normal_targets: HashMap<u64, (String, String, String)> = HashMap::new();
+    let mut erased_seqs: HashSet<u64> = HashSet::new();
 
     loop {
         line.clear();
@@ -164,55 +516,178 @@ pub fn verify_wal_journal(root: &Path) -> Result<WalVerifyReport, String> {
         if trimmed.is_empty() {
             continue;
         }
+        let last_ok_seq = expected_seq.saturating_sub(1);
         let ev: WalEvent = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                return Ok(WalVerifyReport {
+                return Ok(broken_wal_load(
                     entries,
-                    last_seq: expected_seq.saturating_sub(1),
-                    head_hash: expected_prev,
-                    intact: false,
-                    first_broken_seq: Some(expected_seq),
-                    error: Some(format!("json parse error at seq {expected_seq}: {e}")),
-                });
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    expected_seq,
+                    format!("json parse error at seq {expected_seq}: {e}"),
+                ));
             }
         };
         if ev.seq != expected_seq {
-            return Ok(WalVerifyReport {
+            return Ok(broken_wal_load(
                 entries,
-                last_seq: expected_seq.saturating_sub(1),
-                head_hash: expected_prev,
-                intact: false,
-                first_broken_seq: Some(ev.seq),
-                error: Some(format!("seq gap: expected {expected_seq}, got {}", ev.seq)),
-            });
+                last_ok_seq,
+                expected_prev,
+                erased_seqs,
+                ev.seq,
+                format!("seq gap: expected {expected_seq}, got {}", ev.seq),
+            ));
         }
         if ev.prev_hash != expected_prev {
-            return Ok(WalVerifyReport {
+            return Ok(broken_wal_load(
                 entries,
-                last_seq: expected_seq.saturating_sub(1),
-                head_hash: expected_prev.clone(),
-                intact: false,
-                first_broken_seq: Some(ev.seq),
-                error: Some(format!(
+                last_ok_seq,
+                expected_prev.clone(),
+                erased_seqs,
+                ev.seq,
+                format!(
                     "prev_hash mismatch at seq {}: {} != {}",
                     ev.seq, ev.prev_hash, expected_prev
-                )),
-            });
+                ),
+            ));
         }
-        let expected_payload_sha = sha256_hex(
-            format!("{}\n{}\n{}", ev.title, ev.privacy_class, ev.body_text).as_bytes(),
-        );
-        if ev.payload_sha256 != expected_payload_sha {
-            return Ok(WalVerifyReport {
+        if !ev.body_text.is_empty() {
+            return Ok(broken_wal_load(
                 entries,
-                last_seq: expected_seq.saturating_sub(1),
-                head_hash: expected_prev,
-                intact: false,
-                first_broken_seq: Some(ev.seq),
-                error: Some(format!("payload_sha256 mismatch at seq {}", ev.seq)),
-            });
+                last_ok_seq,
+                expected_prev,
+                erased_seqs,
+                ev.seq,
+                format!(
+                    "inline plaintext body_text disallowed in detached WAL at seq {}",
+                    ev.seq
+                ),
+            ));
         }
+
+        if ev.op == ERASE_WAL_OP {
+            let (Some(target_seq), Some(erased_blob_id), Some(reason)) = (
+                ev.erased_target_seq,
+                ev.erased_blob_id.as_deref(),
+                ev.erasure_reason.as_deref(),
+            ) else {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("erasure receipt missing metadata at seq {}", ev.seq),
+                ));
+            };
+            if !ev.payload_erased
+                || ev.title != "[ERASED]"
+                || ev.body_blob_id.is_some()
+                || reason.trim().is_empty()
+                || target_seq >= ev.seq
+                || erased_seqs.contains(&target_seq)
+            {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("invalid erasure marker at seq {}", ev.seq),
+                ));
+            }
+            let Some((orig_doc_id, orig_blob_id, orig_commitment)) = normal_targets.get(&target_seq)
+            else {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("erasure target seq {target_seq} not found at seq {}", ev.seq),
+                ));
+            };
+            if orig_doc_id != &ev.doc_id
+                || orig_blob_id != erased_blob_id
+                || orig_commitment != &ev.body_commitment
+            {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!(
+                        "erasure commitment mismatch for target seq {target_seq} at seq {}",
+                        ev.seq
+                    ),
+                ));
+            }
+            let expected_payload_sha = compute_erasure_payload_commitment(
+                target_seq,
+                erased_blob_id,
+                &ev.body_commitment,
+                reason,
+            );
+            if ev.payload_sha256 != expected_payload_sha {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("erasure payload_sha256 mismatch at seq {}", ev.seq),
+                ));
+            }
+            erased_seqs.insert(target_seq);
+        } else {
+            let Some(blob_id) = ev.body_blob_id.as_deref() else {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("missing body_blob_id at seq {}", ev.seq),
+                ));
+            };
+            if ev.payload_erased
+                || !is_valid_blob_id(blob_id)
+                || !is_valid_sha256_hex(&ev.body_commitment)
+            {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("invalid detached commitment fields at seq {}", ev.seq),
+                ));
+            }
+            let expected_payload_sha =
+                compute_payload_commitment(&ev.title, &ev.privacy_class, &ev.body_commitment);
+            if ev.payload_sha256 != expected_payload_sha {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("payload_sha256 mismatch at seq {}", ev.seq),
+                ));
+            }
+            normal_targets.insert(
+                ev.seq,
+                (
+                    ev.doc_id.clone(),
+                    blob_id.to_string(),
+                    ev.body_commitment.clone(),
+                ),
+            );
+        }
+
         let calc = compute_wal_event_hash(
             &ev.prev_hash,
             ev.seq,
@@ -222,33 +697,91 @@ pub fn verify_wal_journal(root: &Path) -> Result<WalVerifyReport, String> {
             &ev.payload_sha256,
         );
         if ev.event_hash != calc {
-            return Ok(WalVerifyReport {
+            return Ok(broken_wal_load(
                 entries,
-                last_seq: expected_seq.saturating_sub(1),
-                head_hash: expected_prev,
-                intact: false,
-                first_broken_seq: Some(ev.seq),
-                error: Some(format!("event_hash mismatch at seq {}", ev.seq)),
-            });
+                last_ok_seq,
+                expected_prev,
+                erased_seqs,
+                ev.seq,
+                format!("event_hash mismatch at seq {}", ev.seq),
+            ));
         }
-        expected_prev = ev.event_hash;
+        expected_prev = ev.event_hash.clone();
         expected_seq += 1;
         entries += 1;
+        events.push(ev);
     }
 
-    Ok(WalVerifyReport {
-        entries,
-        last_seq: expected_seq.saturating_sub(1),
-        head_hash: expected_prev,
-        intact: true,
-        first_broken_seq: None,
-        error: None,
+    let last_ok_seq = expected_seq.saturating_sub(1);
+    let blobs = load_wal_blobs_readonly(root)?;
+    for ev in &events {
+        if ev.op == ERASE_WAL_OP {
+            continue;
+        }
+        let blob_id = ev.body_blob_id.as_deref().unwrap_or("");
+        if erased_seqs.contains(&ev.seq) {
+            if blobs.contains_key(blob_id) {
+                return Ok(broken_wal_load(
+                    entries,
+                    last_ok_seq,
+                    expected_prev,
+                    erased_seqs,
+                    ev.seq,
+                    format!("erased detached blob still present on disk at seq {}", ev.seq),
+                ));
+            }
+            continue;
+        }
+        let Some(blob) = blobs.get(blob_id) else {
+            return Ok(broken_wal_load(
+                entries,
+                last_ok_seq,
+                expected_prev,
+                erased_seqs,
+                ev.seq,
+                format!("detached body blob missing for seq {}", ev.seq),
+            ));
+        };
+        let actual_commitment = compute_body_commitment(&blob.salt_hex, &blob.body_text);
+        if actual_commitment != ev.body_commitment {
+            return Ok(broken_wal_load(
+                entries,
+                last_ok_seq,
+                expected_prev,
+                erased_seqs,
+                ev.seq,
+                format!("detached body_commitment mismatch at seq {}", ev.seq),
+            ));
+        }
+    }
+
+    Ok(VerifiedWalLoad {
+        report: WalVerifyReport {
+            entries,
+            last_seq: last_ok_seq,
+            head_hash: expected_prev,
+            intact: true,
+            erased_payloads: erased_seqs.len(),
+            first_broken_seq: None,
+            error: None,
+        },
+        events,
+        erased_seqs,
+        blobs,
     })
 }
 
+/// Verify the append-only chained SHA-256 WAL journal at `<root>/.kernel/journal/events.jsonl`.
+pub fn verify_wal_journal(root: &Path) -> Result<WalVerifyReport, String> {
+    let _wal_lock = WalLockGuard::shared_if_present(root)?;
+    Ok(verify_and_load_wal_unlocked(root)?.report)
+}
+
 /// Append a batch (or single event) to the chained SHA-256 WAL journal.
-/// Syncs the journal file on every call (`F_FULLFSYNC`), and fsyncs the parent
-/// directory only when the journal file is newly created (single-creation barrier).
+/// Acquires exclusive `flock` on `.kernel/locks/wal.lock` BEFORE reading/verifying
+/// the WAL head to eliminate verify-before-lock TOCTOU races.
+/// Stores salted plaintext payloads in `.kernel/journal/blobs.sqlite` and writes only
+/// `body_commitment` + `body_blob_id` into `events.jsonl`.
 pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent, String> {
     if items.is_empty() {
         return Err("append_wal_events requires at least one item".into());
@@ -258,12 +791,19 @@ pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent
 
     let jdir = journal_dir_path(root);
     fs::create_dir_all(&jdir).map_err(|e| format!("mkdir {}: {e}", jdir.display()))?;
-    let jpath = journal_file_path(root);
-    if jpath.exists() {
-        reject_special_file(&jpath)?;
-    }
 
-    let report = verify_wal_journal(root)?;
+    // ATK-03 fix: hold exclusive lock BEFORE verifying chain head or checking existence.
+    let _wal_lock = WalLockGuard::exclusive(root)?;
+
+    let jpath = journal_file_path(root);
+    reject_non_regular_if_exists(&jpath)?;
+    let newly_created = match fs::symlink_metadata(&jpath) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(format!("lstat wal {}: {e}", jpath.display())),
+        Ok(_) => false,
+    };
+
+    let report = verify_and_load_wal_unlocked(root)?.report;
     if !report.intact {
         return Err(format!(
             "wal_chain_corrupt: {}",
@@ -271,9 +811,99 @@ pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent
         ));
     }
 
+    let start_seq = report
+        .last_seq
+        .checked_add(1)
+        .ok_or_else(|| "wal_seq_overflow".to_string())?;
+    if report.last_seq.checked_add(items.len() as u64).is_none() {
+        return Err("wal_seq_overflow".into());
+    }
     let mut prev_hash = report.head_hash;
-    let mut seq = report.last_seq + 1;
-    let newly_created = !jpath.exists();
+    let ts = now_iso8601();
+
+    let mut prepared_blobs: Vec<(String, u64, String, String, String)> =
+        Vec::with_capacity(items.len());
+    let mut prepared_events: Vec<WalEvent> = Vec::with_capacity(items.len());
+    for (seq, item) in (start_seq..).zip(items.iter()) {
+        let salt_hex = generate_salt_hex()?;
+        let body_commitment = compute_body_commitment(&salt_hex, &item.body_text);
+        let blob_id = format!("seq_{seq:016}_{}", &body_commitment[..16]);
+        let payload_sha256 =
+            compute_payload_commitment(&item.title, &item.privacy_class, &body_commitment);
+        let event_hash = compute_wal_event_hash(
+            &prev_hash,
+            seq,
+            &item.op,
+            &item.doc_id,
+            &item.rel_path,
+            &payload_sha256,
+        );
+        prepared_blobs.push((
+            blob_id.clone(),
+            seq,
+            salt_hex,
+            item.body_text.clone(),
+            body_commitment.clone(),
+        ));
+        let ev = WalEvent {
+            seq,
+            ts_utc: ts.clone(),
+            op: item.op.clone(),
+            doc_id: item.doc_id.clone(),
+            rel_path: item.rel_path.clone(),
+            parent_dir: item.parent_dir.clone(),
+            depth: item.depth,
+            title: item.title.clone(),
+            stage: item.stage.clone(),
+            trust: item.trust.clone(),
+            privacy_class: item.privacy_class.clone(),
+            body_text: String::new(),
+            body_commitment,
+            body_blob_id: Some(blob_id),
+            payload_erased: false,
+            erased_target_seq: None,
+            erased_blob_id: None,
+            erasure_reason: None,
+            tags: item.tags.clone(),
+            links: item.links.clone(),
+            payload_sha256,
+            prev_hash: prev_hash.clone(),
+            event_hash: event_hash.clone(),
+        };
+        prev_hash = event_hash;
+        prepared_events.push(ev);
+    }
+
+    // Commit detached salted payload blobs durably before appending to events.jsonl.
+    {
+        let blob_conn = open_wal_blobs_db_rw(root)?;
+        let tx = ImmediateTx::begin(&blob_conn)?;
+        blob_conn
+            .execute(
+                "DELETE FROM wal_payload_blobs WHERE seq >= ?1",
+                params![start_seq as i64],
+            )
+            .map_err(|e| format!("clean uncommitted wal blobs: {e}"))?;
+        {
+            let mut ins = blob_conn
+                .prepare_cached(
+                    "INSERT INTO wal_payload_blobs(blob_id, seq, salt_hex, body_text, body_commitment)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| format!("prepare insert wal blob: {e}"))?;
+            for (blob_id, ev_seq, salt_hex, body_text, body_commitment) in &prepared_blobs {
+                ins.execute(params![
+                    blob_id,
+                    *ev_seq as i64,
+                    salt_hex,
+                    body_text,
+                    body_commitment
+                ])
+                .map_err(|e| format!("insert wal blob seq {ev_seq}: {e}"))?;
+            }
+        }
+        tx.commit()?;
+    }
 
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -286,72 +916,13 @@ pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent
         .open(&jpath)
         .map_err(|e| format!("open wal {}: {e}", jpath.display()))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(format!(
-                "flock wal failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    let mut writer = BufWriter::with_capacity(256 * 1024, &file);
+    for ev in &prepared_events {
+        serde_json::to_writer(&mut writer, ev).map_err(|e| e.to_string())?;
+        writer.write_all(b"\n").map_err(|e| e.to_string())?;
     }
-
-    let mut last_ev: Option<WalEvent> = None;
-    let write_res: Result<(), String> = (|| {
-        let mut writer = BufWriter::with_capacity(256 * 1024, &file);
-        let ts = now_iso8601();
-        for item in items {
-            let payload_sha256 = sha256_hex(
-                format!("{}\n{}\n{}", item.title, item.privacy_class, item.body_text).as_bytes(),
-            );
-            let event_hash = compute_wal_event_hash(
-                &prev_hash,
-                seq,
-                &item.op,
-                &item.doc_id,
-                &item.rel_path,
-                &payload_sha256,
-            );
-            let ev = WalEvent {
-                seq,
-                ts_utc: ts.clone(),
-                op: item.op.clone(),
-                doc_id: item.doc_id.clone(),
-                rel_path: item.rel_path.clone(),
-                parent_dir: item.parent_dir.clone(),
-                depth: item.depth,
-                title: item.title.clone(),
-                stage: item.stage.clone(),
-                trust: item.trust.clone(),
-                privacy_class: item.privacy_class.clone(),
-                body_text: item.body_text.clone(),
-                tags: item.tags.clone(),
-                links: item.links.clone(),
-                payload_sha256,
-                prev_hash: prev_hash.clone(),
-                event_hash: event_hash.clone(),
-            };
-            serde_json::to_writer(&mut writer, &ev).map_err(|e| e.to_string())?;
-            writer.write_all(b"\n").map_err(|e| e.to_string())?;
-            prev_hash = event_hash;
-            seq += 1;
-            last_ev = Some(ev);
-        }
-        writer.flush().map_err(|e| e.to_string())?;
-        fullfsync_file(&file)?;
-        Ok(())
-    })();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-    write_res?;
+    writer.flush().map_err(|e| e.to_string())?;
+    fullfsync_file(&file)?;
 
     if newly_created {
         if let Ok(dir) = File::open(&jdir) {
@@ -359,7 +930,137 @@ pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent
         }
     }
 
-    Ok(last_ev.unwrap())
+    Ok(prepared_events.pop().unwrap())
+}
+
+/// Cryptographically erase a detached WAL body payload and its 256-bit random salt while
+/// appending a hash-chained `erase_payload` receipt so `verify_wal_journal()` stays `VALID`.
+pub fn erase_wal_payload(
+    root: &Path,
+    target_seq: u64,
+    reason: &str,
+    actor: &str,
+) -> Result<WalEvent, String> {
+    if reason.trim().is_empty() {
+        return Err("erasure_reason_required".into());
+    }
+    if actor.trim().is_empty() {
+        return Err("erasure_actor_required".into());
+    }
+    reject_cloud_sync_path(root)?;
+    reject_fenced_path(root)?;
+
+    let _wal_lock = WalLockGuard::exclusive(root)?;
+    let loaded = verify_and_load_wal_unlocked(root)?;
+    if !loaded.report.intact {
+        return Err(format!(
+            "wal_chain_corrupt: {}",
+            loaded.report.error.unwrap_or_else(|| "unknown error".into())
+        ));
+    }
+    let target = loaded
+        .events
+        .iter()
+        .find(|ev| ev.seq == target_seq)
+        .ok_or_else(|| format!("wal_target_seq_not_found: {target_seq}"))?;
+    if target.op == ERASE_WAL_OP {
+        return Err(format!("cannot_erase_erasure_receipt: seq {target_seq}"));
+    }
+    if loaded.erased_seqs.contains(&target_seq) {
+        return Err(format!("wal_payload_already_erased: seq {target_seq}"));
+    }
+    let blob_id = target
+        .body_blob_id
+        .clone()
+        .ok_or_else(|| format!("wal_target_missing_blob_id: seq {target_seq}"))?;
+
+    let seq = loaded
+        .report
+        .last_seq
+        .checked_add(1)
+        .ok_or_else(|| "wal_seq_overflow".to_string())?;
+    let prev_hash = loaded.report.head_hash;
+    let full_reason = format!("{actor}:{reason}");
+    let payload_sha256 = compute_erasure_payload_commitment(
+        target_seq,
+        &blob_id,
+        &target.body_commitment,
+        &full_reason,
+    );
+    let event_hash = compute_wal_event_hash(
+        &prev_hash,
+        seq,
+        ERASE_WAL_OP,
+        &target.doc_id,
+        &target.rel_path,
+        &payload_sha256,
+    );
+    let erasure_ev = WalEvent {
+        seq,
+        ts_utc: now_iso8601(),
+        op: ERASE_WAL_OP.into(),
+        doc_id: target.doc_id.clone(),
+        rel_path: target.rel_path.clone(),
+        parent_dir: target.parent_dir.clone(),
+        depth: target.depth,
+        title: "[ERASED]".into(),
+        stage: target.stage.clone(),
+        trust: target.trust.clone(),
+        privacy_class: target.privacy_class.clone(),
+        body_text: String::new(),
+        body_commitment: target.body_commitment.clone(),
+        body_blob_id: None,
+        payload_erased: true,
+        erased_target_seq: Some(target_seq),
+        erased_blob_id: Some(blob_id.clone()),
+        erasure_reason: Some(full_reason),
+        tags: Vec::new(),
+        links: Vec::new(),
+        payload_sha256,
+        prev_hash,
+        event_hash,
+    };
+
+    let jpath = journal_file_path(root);
+    reject_non_regular_if_exists(&jpath)?;
+    let mut opts = OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&jpath)
+        .map_err(|e| format!("open wal for erasure receipt: {e}"))?;
+    let mut writer = BufWriter::new(&file);
+    serde_json::to_writer(&mut writer, &erasure_ev).map_err(|e| e.to_string())?;
+    writer.write_all(b"\n").map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    fullfsync_file(&file)?;
+
+    // Physically scrub the detached plaintext body and salt from blobs.sqlite.
+    let blob_conn = open_wal_blobs_db_rw(root)?;
+    {
+        let tx = ImmediateTx::begin(&blob_conn)?;
+        blob_conn
+            .execute(
+                "DELETE FROM wal_payload_blobs WHERE blob_id = ?1",
+                params![blob_id],
+            )
+            .map_err(|e| format!("delete erased wal blob: {e}"))?;
+        tx.commit()?;
+    }
+    blob_conn
+        .execute_batch("VACUUM;")
+        .map_err(|e| format!("vacuum wal blobs after erasure: {e}"))?;
+    drop(blob_conn);
+    let bpath = wal_blobs_db_path(root);
+    if let Ok(bf) = open_readonly_nofollow(&bpath) {
+        fullfsync_file(&bf)?;
+    }
+
+    Ok(erasure_ev)
 }
 
 /// Replay the entire chained SHA-256 WAL journal into `index.sqlite` in a single transaction,
@@ -367,35 +1068,13 @@ pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent
 pub fn replay_wal_to_index(root: &Path) -> Result<WalReplayReport, String> {
     let t0 = std::time::Instant::now();
     reject_cloud_sync_path(root)?;
-    let vrep = verify_wal_journal(root)?;
-    if !vrep.intact {
+    let _wal_lock = WalLockGuard::shared_if_present(root)?;
+    let loaded = verify_and_load_wal_unlocked(root)?;
+    if !loaded.report.intact {
         return Err(format!(
             "wal_replay_aborted_tamper: {}",
-            vrep.error.unwrap_or_else(|| "corrupt wal".into())
+            loaded.report.error.unwrap_or_else(|| "corrupt wal".into())
         ));
-    }
-
-    let jpath = journal_file_path(root);
-    let mut events = Vec::new();
-    if jpath.exists() {
-        let file = open_readonly_nofollow(&jpath)?;
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("read wal: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let ev: WalEvent = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
-            events.push(ev);
-        }
     }
 
     let db_path = crate::index::index_db_path(root);
@@ -407,6 +1086,7 @@ pub fn replay_wal_to_index(root: &Path) -> Result<WalReplayReport, String> {
     .map_err(|e| format!("clear index tables: {e}"))?;
 
     let mut events_replayed = 0usize;
+    let mut last_live_seq_by_doc: HashMap<String, u64> = HashMap::new();
     {
         let mut ins_doc = conn.prepare_cached(
             "INSERT OR REPLACE INTO docs(doc_id, rel_path, parent_dir, depth, title, stage, trust, sha256, mtime_ns, access_count, last_access, body_text, privacy_class)
@@ -423,16 +1103,51 @@ pub fn replay_wal_to_index(root: &Path) -> Result<WalReplayReport, String> {
         let mut del_doc = conn
             .prepare_cached("DELETE FROM docs WHERE doc_id = ?1")
             .map_err(|e| e.to_string())?;
+        let mut del_tags = conn
+            .prepare_cached("DELETE FROM doc_tags WHERE doc_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut del_links = conn
+            .prepare_cached("DELETE FROM doc_links WHERE src_id = ?1")
+            .map_err(|e| e.to_string())?;
 
         let now = now_unix_secs().max(1);
-        for ev in &events {
+        for ev in &loaded.events {
             events_replayed += 1;
+            if ev.op == ERASE_WAL_OP {
+                let target_seq = ev.erased_target_seq.unwrap_or(0);
+                let should_delete = last_live_seq_by_doc
+                    .get(&ev.doc_id)
+                    .copied()
+                    .map(|live_seq| live_seq <= target_seq)
+                    .unwrap_or(true);
+                if should_delete {
+                    del_tags.execute(params![ev.doc_id]).map_err(|e| e.to_string())?;
+                    del_links.execute(params![ev.doc_id]).map_err(|e| e.to_string())?;
+                    del_doc.execute(params![ev.doc_id]).map_err(|e| e.to_string())?;
+                    last_live_seq_by_doc.remove(&ev.doc_id);
+                }
+                continue;
+            }
+            if loaded.erased_seqs.contains(&ev.seq) {
+                continue;
+            }
             if ev.op == "delete" || ev.op == "tombstone" {
+                del_tags.execute(params![ev.doc_id]).map_err(|e| e.to_string())?;
+                del_links.execute(params![ev.doc_id]).map_err(|e| e.to_string())?;
                 del_doc
                     .execute(params![ev.doc_id])
                     .map_err(|e| e.to_string())?;
+                last_live_seq_by_doc.remove(&ev.doc_id);
                 continue;
             }
+            let blob_id = ev
+                .body_blob_id
+                .as_deref()
+                .ok_or_else(|| format!("replay missing blob_id at seq {}", ev.seq))?;
+            let blob = loaded
+                .blobs
+                .get(blob_id)
+                .ok_or_else(|| format!("replay missing detached blob at seq {}", ev.seq))?;
             ins_doc
                 .execute(params![
                     ev.doc_id,
@@ -444,10 +1159,11 @@ pub fn replay_wal_to_index(root: &Path) -> Result<WalReplayReport, String> {
                     ev.trust,
                     ev.payload_sha256,
                     now,
-                    ev.body_text,
+                    blob.body_text,
                     ev.privacy_class,
                 ])
                 .map_err(|e| format!("replay insert doc {}: {e}", ev.doc_id))?;
+            last_live_seq_by_doc.insert(ev.doc_id.clone(), ev.seq);
             for tag in &ev.tags {
                 ins_tag
                     .execute(params![ev.doc_id, tag])
@@ -471,7 +1187,7 @@ pub fn replay_wal_to_index(root: &Path) -> Result<WalReplayReport, String> {
     Ok(WalReplayReport {
         events_replayed,
         docs_indexed: docs_indexed.max(0) as usize,
-        head_hash: vrep.head_hash,
+        head_hash: loaded.report.head_hash,
         elapsed_ms: t0.elapsed().as_millis(),
     })
 }
@@ -675,6 +1391,8 @@ pub struct TamperLocateResult {
 pub struct AuditReceiptRow {
     pub seq: i64,
     pub effect_id: String,
+    pub topic_action: String,
+    pub args_sha256: String,
     pub prev_state: String,
     pub next_state: String,
     pub actor: String,
@@ -717,15 +1435,59 @@ pub struct OpsStore {
     batch_epoch_ms: i64,
 }
 
+pub fn compute_args_commitment(salt_hex: &str, args_json: &str) -> String {
+    let mut hasher = Sha256::new();
+    write_lp_field(&mut hasher, ARGS_COMMITMENT_DOMAIN);
+    write_lp_field(&mut hasher, salt_hex);
+    write_lp_field(&mut hasher, args_json);
+    hex_digest(hasher.finalize())
+}
+
+/// Compute the unambiguous length-prefixed SHA-256 audit chain digest binding
+/// `topic_action` and `args_sha256` alongside state transition metadata (ATK-02 fix).
+#[allow(clippy::too_many_arguments)]
 pub fn compute_audit_hash(
     prev_hash: &str,
     effect_id: &str,
+    topic_action: &str,
+    args_sha256: &str,
     prev_state: &str,
     next_state: &str,
     actor: &str,
     ts: i64,
 ) -> String {
-    sha256_hex(format!("{prev_hash}|{effect_id}|{prev_state}|{next_state}|{actor}|{ts}").as_bytes())
+    let mut hasher = Sha256::new();
+    write_lp_field(&mut hasher, AUDIT_HASH_DOMAIN);
+    write_lp_field(&mut hasher, prev_hash);
+    write_lp_field(&mut hasher, effect_id);
+    write_lp_field(&mut hasher, topic_action);
+    write_lp_field(&mut hasher, args_sha256);
+    write_lp_field(&mut hasher, prev_state);
+    write_lp_field(&mut hasher, next_state);
+    write_lp_field(&mut hasher, actor);
+    write_lp_field(&mut hasher, &ts.to_string());
+    hex_digest(hasher.finalize())
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_ddl: &str,
+) -> Result<(), String> {
+    let mut st = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("table_info {table}: {e}"))?;
+    let cols: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("query table_info {table}: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read table_info {table}: {e}"))?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {col_ddl};"))
+            .map_err(|e| format!("alter {table} add {column}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn append_audit_conn(
@@ -736,6 +1498,13 @@ fn append_audit_conn(
     actor: &str,
     ts: i64,
 ) -> Result<(), String> {
+    let (topic_action, args_sha256): (String, String) = conn
+        .query_row(
+            "SELECT topic_action, args_sha256 FROM effect_queue WHERE effect_id = ?1",
+            [eid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| format!("read effect metadata for audit {eid}: {e}"))?;
     let prev_h: String = match conn.query_row(
         "SELECT entry_hash FROM effect_audit_log ORDER BY seq DESC LIMIT 1",
         [],
@@ -745,10 +1514,30 @@ fn append_audit_conn(
         Err(rusqlite::Error::QueryReturnedNoRows) => "GENESIS".into(),
         Err(e) => return Err(format!("read last audit hash: {e}")),
     };
-    let entry_h = compute_audit_hash(&prev_h, eid, prev_s, next_s, actor, ts);
+    let entry_h = compute_audit_hash(
+        &prev_h,
+        eid,
+        &topic_action,
+        &args_sha256,
+        prev_s,
+        next_s,
+        actor,
+        ts,
+    );
     conn.execute(
-        "INSERT INTO effect_audit_log(effect_id, prev_state, next_state, actor, ts, prev_hash, entry_hash) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![eid, prev_s, next_s, actor, ts, prev_h, entry_h],
+        "INSERT INTO effect_audit_log(effect_id, topic_action, args_sha256, prev_state, next_state, actor, ts, prev_hash, entry_hash)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            eid,
+            topic_action,
+            args_sha256,
+            prev_s,
+            next_s,
+            actor,
+            ts,
+            prev_h,
+            entry_h
+        ],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -758,6 +1547,7 @@ impl OpsStore {
     pub fn open(db_path: &Path) -> Result<Self, String> {
         reject_cloud_sync_path(db_path)?;
         reject_fenced_path(db_path)?;
+        reject_sqlite_sidecars(db_path)?;
         if let Some(p) = db_path.parent() {
             fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
             for sub in DOTKERNEL_STATE_SUBDIRS {
@@ -778,6 +1568,7 @@ impl OpsStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA fullfsync = ON;
+             PRAGMA secure_delete = ON;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS effect_queue (
@@ -788,6 +1579,8 @@ impl OpsStore {
                  irreversible INTEGER NOT NULL CHECK(irreversible IN (0,1)),
                  args_json TEXT NOT NULL,
                  args_sha256 TEXT NOT NULL,
+                 args_salt TEXT NOT NULL DEFAULT '',
+                 args_erased INTEGER NOT NULL DEFAULT 0 CHECK(args_erased IN (0,1)),
                  run_epoch INTEGER NOT NULL DEFAULT 1,
                  fencing_token INTEGER NOT NULL DEFAULT 0,
                  confirm_ms INTEGER,
@@ -798,6 +1591,8 @@ impl OpsStore {
              CREATE TABLE IF NOT EXISTS effect_audit_log (
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  effect_id TEXT NOT NULL REFERENCES effect_queue(effect_id),
+                 topic_action TEXT NOT NULL DEFAULT '',
+                 args_sha256 TEXT NOT NULL DEFAULT '',
                  prev_state TEXT NOT NULL,
                  next_state TEXT NOT NULL,
                  actor TEXT NOT NULL,
@@ -815,6 +1610,25 @@ impl OpsStore {
              );",
         )
         .map_err(|e| format!("init ops schema: {e}"))?;
+        ensure_column_exists(&conn, "effect_queue", "args_salt", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column_exists(
+            &conn,
+            "effect_queue",
+            "args_erased",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(args_erased IN (0,1))",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "effect_audit_log",
+            "topic_action",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "effect_audit_log",
+            "args_sha256",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         if !no_hold_table_existed {
             Self::seed_default_no_hold_rows(&conn)?;
         }
@@ -889,12 +1703,13 @@ impl OpsStore {
     ) -> Result<String, String> {
         reject_args_fenced_paths(args_json)?;
         let now = now_unix_secs();
-        let sha = sha256_hex(args_json.as_bytes());
+        let salt = generate_salt_hex()?;
+        let sha = compute_args_commitment(&salt, args_json);
         let tx = ImmediateTx::begin(&self.conn)?;
         self.conn.execute(
-            "INSERT INTO effect_queue(effect_id, idempotency_key, topic_action, state, irreversible, args_json, args_sha256, run_epoch, fencing_token, confirm_ms, created_at, updated_at)
-             VALUES (?1,?2,?3,'Proposed',?4,?5,?6,1,0,NULL,?7,?7)",
-            params![effect_id, idem_key, action, i64::from(irreversible), args_json, sha, now],
+            "INSERT INTO effect_queue(effect_id, idempotency_key, topic_action, state, irreversible, args_json, args_sha256, args_salt, args_erased, run_epoch, fencing_token, confirm_ms, created_at, updated_at)
+             VALUES (?1,?2,?3,'Proposed',?4,?5,?6,?7,0,1,0,NULL,?8,?8)",
+            params![effect_id, idem_key, action, i64::from(irreversible), args_json, sha, salt, now],
         )
         .map_err(|e| format!("propose_effect: {e}"))?;
         append_audit_conn(&self.conn, effect_id, "NONE", "Proposed", actor, now)?;
@@ -1124,66 +1939,111 @@ impl OpsStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    pub fn verify_audit_chain(&self) -> Result<usize, String> {
-        let mut st = self
+    /// Cryptographically erase plaintext `args_json` and `args_salt` for a terminal effect
+    /// while preserving `args_sha256` commitment and appending a chained `ArgsErased` receipt.
+    pub fn erase_effect_args(
+        &mut self,
+        effect_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("erasure_reason_required".into());
+        }
+        if actor.trim().is_empty() {
+            return Err("erasure_actor_required".into());
+        }
+        let now = now_unix_secs();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let (state, erased): (String, i64) = self
             .conn
-            .prepare(
-                "SELECT seq, effect_id, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
+            .query_row(
+                "SELECT state, args_erased FROM effect_queue WHERE effect_id = ?1",
+                [effect_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("effect not found {effect_id}: {e}"))?;
+        if !matches!(state.as_str(), "Done" | "Unknown" | "Failed" | "Cancelled") {
+            return Err(format!(
+                "cannot erase args from non-terminal state {state}: {effect_id}"
+            ));
+        }
+        if erased != 0 {
+            return Err(format!("effect_args_already_erased: {effect_id}"));
+        }
+        self.conn
+            .execute(
+                "UPDATE effect_queue SET args_json = '', args_salt = '', args_erased = 1, updated_at = ?2 WHERE effect_id = ?1",
+                params![effect_id, now],
             )
             .map_err(|e| e.to_string())?;
-        let mut expected = "GENESIS".to_string();
-        let mut count = 0usize;
-        for row in st
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?
-        {
-            let (seq, eid, ps, ns, actor, ts, ph, eh) = row.map_err(|e| e.to_string())?;
-            if ph != expected {
-                return Err(format!(
-                    "audit_chain_broken at seq={seq}: {ph} != {expected}"
-                ));
-            }
-            let calc = compute_audit_hash(&ph, &eid, &ps, &ns, &actor, ts);
-            if calc != eh {
-                return Err(format!("audit_hash_mismatch at seq={seq}"));
-            }
-            expected = eh;
-            count += 1;
-        }
-        Ok(count)
+        let audit_actor = format!("{actor}:erase_args:{reason}");
+        append_audit_conn(
+            &self.conn,
+            effect_id,
+            &state,
+            ARGS_ERASED_AUDIT_STATE,
+            &audit_actor,
+            now,
+        )?;
+        tx.commit()?;
+        // Truncate WAL and VACUUM under PRAGMA secure_delete=ON to scrub freed pages on disk.
+        self.conn
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(|e| format!("scrub ops db after args erasure: {e}"))?;
+        self.pending = 0;
+        Ok(())
     }
 
-    pub fn tamper_locate(&self) -> Result<TamperLocateResult, String> {
+    fn inspect_audit_chain(&self) -> Result<(TamperLocateResult, Option<String>), String> {
         let mut st = self
             .conn
             .prepare(
-                "SELECT seq, effect_id, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
+                "SELECT a.seq, a.effect_id, a.topic_action, a.args_sha256, a.prev_state, a.next_state, a.actor, a.ts, a.prev_hash, a.entry_hash,
+                        q.topic_action, q.args_sha256, q.args_json, q.args_salt, q.args_erased
+                 FROM effect_audit_log a
+                 LEFT JOIN effect_queue q ON q.effect_id = a.effect_id
+                 ORDER BY a.seq ASC",
             )
             .map_err(|e| e.to_string())?;
-        type AuditWalRow = (i64, String, String, String, String, i64, String, String);
-        let rows: Vec<AuditWalRow> = st
+        struct JoinedAuditRow {
+            seq: i64,
+            effect_id: String,
+            a_action: String,
+            a_args_sha: String,
+            prev_state: String,
+            next_state: String,
+            actor: String,
+            ts: i64,
+            prev_hash: String,
+            entry_hash: String,
+            q_action: Option<String>,
+            q_args_sha: Option<String>,
+            q_args_json: Option<String>,
+            q_args_salt: Option<String>,
+            q_args_erased: Option<i64>,
+        }
+        let rows: Vec<JoinedAuditRow> = st
             .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
+                Ok(JoinedAuditRow {
+                    seq: r.get(0)?,
+                    effect_id: r.get(1)?,
+                    a_action: r.get(2)?,
+                    a_args_sha: r.get(3)?,
+                    prev_state: r.get(4)?,
+                    next_state: r.get(5)?,
+                    actor: r.get(6)?,
+                    ts: r.get(7)?,
+                    prev_hash: r.get(8)?,
+                    entry_hash: r.get(9)?,
+                    q_action: r.get(10)?,
+                    q_args_sha: r.get(11)?,
+                    q_args_json: r.get(12)?,
+                    q_args_salt: r.get(13)?,
+                    q_args_erased: r.get(14)?,
+                })
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
@@ -1192,41 +2052,195 @@ impl OpsStore {
         let total = rows.len();
         let mut expected_prev = "GENESIS".to_string();
         let mut verified_prefix = 0usize;
+        let mut verified_erased_effects: HashSet<String> = HashSet::new();
 
-        for (seq, eid, ps, ns, actor, ts, ph, eh) in &rows {
-            if *ph != expected_prev {
-                return Ok(TamperLocateResult {
-                    verified_prefix,
-                    total,
-                    first_broken_seq: Some(*seq),
-                    expected_hash: Some(expected_prev),
-                    actual_hash: Some(ph.clone()),
-                    intact: false,
-                });
+        for row in &rows {
+            if row.prev_hash != expected_prev {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: Some(expected_prev.clone()),
+                        actual_hash: Some(row.prev_hash.clone()),
+                        intact: false,
+                    },
+                    Some(format!(
+                        "audit_chain_broken at seq={}: {} != {}",
+                        row.seq, row.prev_hash, expected_prev
+                    )),
+                ));
             }
-            let calc = compute_audit_hash(ph, eid, ps, ns, actor, *ts);
-            if calc != *eh {
-                return Ok(TamperLocateResult {
-                    verified_prefix,
-                    total,
-                    first_broken_seq: Some(*seq),
-                    expected_hash: Some(calc),
-                    actual_hash: Some(eh.clone()),
-                    intact: false,
-                });
+            let (Some(q_action), Some(q_args_sha)) =
+                (row.q_action.as_deref(), row.q_args_sha.as_deref())
+            else {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: Some(row.a_args_sha.clone()),
+                        actual_hash: None,
+                        intact: false,
+                    },
+                    Some(format!(
+                        "audit_effect_missing at seq={} for {}",
+                        row.seq, row.effect_id
+                    )),
+                ));
+            };
+            if row.a_action.is_empty() || row.a_action != q_action {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: Some(row.a_action.clone()),
+                        actual_hash: Some(q_action.to_string()),
+                        intact: false,
+                    },
+                    Some(format!(
+                        "audit_topic_action_mismatch at seq={} for {}",
+                        row.seq, row.effect_id
+                    )),
+                ));
             }
-            expected_prev = eh.clone();
+            if !is_valid_sha256_hex(&row.a_args_sha) || row.a_args_sha != q_args_sha {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: Some(row.a_args_sha.clone()),
+                        actual_hash: Some(q_args_sha.to_string()),
+                        intact: false,
+                    },
+                    Some(format!(
+                        "audit_args_sha256_mismatch at seq={} for {}",
+                        row.seq, row.effect_id
+                    )),
+                ));
+            }
+            let calc = compute_audit_hash(
+                &row.prev_hash,
+                &row.effect_id,
+                &row.a_action,
+                &row.a_args_sha,
+                &row.prev_state,
+                &row.next_state,
+                &row.actor,
+                row.ts,
+            );
+            if calc != row.entry_hash {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: Some(calc),
+                        actual_hash: Some(row.entry_hash.clone()),
+                        intact: false,
+                    },
+                    Some(format!("audit_hash_mismatch at seq={}", row.seq)),
+                ));
+            }
+            if row.next_state == ARGS_ERASED_AUDIT_STATE {
+                verified_erased_effects.insert(row.effect_id.clone());
+            }
+            expected_prev = row.entry_hash.clone();
             verified_prefix += 1;
         }
 
-        Ok(TamperLocateResult {
-            verified_prefix,
-            total,
-            first_broken_seq: None,
-            expected_hash: None,
-            actual_hash: None,
-            intact: true,
-        })
+        // Phase 2: Verify effect_queue payload commitment or valid erasure for every audited effect.
+        let mut checked_effects: HashSet<String> = HashSet::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if !checked_effects.insert(row.effect_id.clone()) {
+                continue;
+            }
+            let q_args_sha = row.q_args_sha.as_deref().unwrap_or("");
+            let q_args_json = row.q_args_json.as_deref().unwrap_or("");
+            let q_args_salt = row.q_args_salt.as_deref().unwrap_or("");
+            let q_args_erased = row.q_args_erased.unwrap_or(0);
+            if q_args_erased != 0 {
+                if !q_args_json.is_empty()
+                    || !q_args_salt.is_empty()
+                    || !verified_erased_effects.contains(&row.effect_id)
+                {
+                    return Ok((
+                        TamperLocateResult {
+                            verified_prefix: idx,
+                            total,
+                            first_broken_seq: Some(row.seq),
+                            expected_hash: Some(q_args_sha.to_string()),
+                            actual_hash: None,
+                            intact: false,
+                        },
+                        Some(format!(
+                            "audit_invalid_args_erasure at seq={} for {}",
+                            row.seq, row.effect_id
+                        )),
+                    ));
+                }
+            } else {
+                if q_args_salt.is_empty() {
+                    return Ok((
+                        TamperLocateResult {
+                            verified_prefix: idx,
+                            total,
+                            first_broken_seq: Some(row.seq),
+                            expected_hash: Some(q_args_sha.to_string()),
+                            actual_hash: None,
+                            intact: false,
+                        },
+                        Some(format!(
+                            "audit_missing_args_salt at seq={} for {}",
+                            row.seq, row.effect_id
+                        )),
+                    ));
+                }
+                let actual = compute_args_commitment(q_args_salt, q_args_json);
+                if actual != q_args_sha {
+                    return Ok((
+                        TamperLocateResult {
+                            verified_prefix: idx,
+                            total,
+                            first_broken_seq: Some(row.seq),
+                            expected_hash: Some(q_args_sha.to_string()),
+                            actual_hash: Some(actual),
+                            intact: false,
+                        },
+                        Some(format!(
+                            "audit_args_payload_mismatch at seq={} for {}",
+                            row.seq, row.effect_id
+                        )),
+                    ));
+                }
+            }
+        }
+
+        Ok((
+            TamperLocateResult {
+                verified_prefix,
+                total,
+                first_broken_seq: None,
+                expected_hash: None,
+                actual_hash: None,
+                intact: true,
+            },
+            None,
+        ))
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<usize, String> {
+        let (res, err) = self.inspect_audit_chain()?;
+        if !res.intact {
+            return Err(err.unwrap_or_else(|| "audit_chain_corrupt".into()));
+        }
+        Ok(res.verified_prefix)
+    }
+
+    pub fn tamper_locate(&self) -> Result<TamperLocateResult, String> {
+        Ok(self.inspect_audit_chain()?.0)
     }
 
     /// Verify the `effect_audit_log` hash chain and report the first broken sequence number if tampered.
@@ -1239,7 +2253,7 @@ impl OpsStore {
         let mut st = self
             .conn
             .prepare(
-                "SELECT seq, effect_id, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
+                "SELECT seq, effect_id, topic_action, args_sha256, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = st
@@ -1247,12 +2261,14 @@ impl OpsStore {
                 Ok(AuditReceiptRow {
                     seq: r.get(0)?,
                     effect_id: r.get(1)?,
-                    prev_state: r.get(2)?,
-                    next_state: r.get(3)?,
-                    actor: r.get(4)?,
-                    ts: r.get(5)?,
-                    prev_hash: r.get(6)?,
-                    entry_hash: r.get(7)?,
+                    topic_action: r.get(2)?,
+                    args_sha256: r.get(3)?,
+                    prev_state: r.get(4)?,
+                    next_state: r.get(5)?,
+                    actor: r.get(6)?,
+                    ts: r.get(7)?,
+                    prev_hash: r.get(8)?,
+                    entry_hash: r.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1301,13 +2317,14 @@ impl OpsStore {
             ));
         }
         let now = now_unix_secs();
-        let sha = sha256_hex(args_json.as_bytes());
+        let salt = generate_salt_hex()?;
+        let sha = compute_args_commitment(&salt, args_json);
         let tx = ImmediateTx::begin(&self.conn)?;
         self.conn
             .execute(
-                "INSERT INTO effect_queue(effect_id, idempotency_key, topic_action, state, irreversible, args_json, args_sha256, run_epoch, fencing_token, confirm_ms, created_at, updated_at)
-                 VALUES (?1,?2,?3,'Done',0,?4,?5,1,0,0,?6,?6)",
-                params![effect_id, idem_key, action, args_json, sha, now],
+                "INSERT INTO effect_queue(effect_id, idempotency_key, topic_action, state, irreversible, args_json, args_sha256, args_salt, args_erased, run_epoch, fencing_token, confirm_ms, created_at, updated_at)
+                 VALUES (?1,?2,?3,'Done',0,?4,?5,?6,0,1,0,0,?7,?7)",
+                params![effect_id, idem_key, action, args_json, sha, salt, now],
             )
             .map_err(|e| format!("record_allowed_local_action: {e}"))?;
         append_audit_conn(&self.conn, effect_id, "NONE", "Done", actor, now)?;
@@ -1319,19 +2336,47 @@ impl OpsStore {
     pub fn verify_on_open(&self) -> Result<VerifyOnOpenResult, String> {
         self.verify_audit_chain()
             .map_err(|e| format!("verify_on_open: audit chain verification failed: {e}"))?;
+        let mut audited_effects: HashSet<String> = HashSet::new();
+        let mut erased_effects: HashSet<String> = HashSet::new();
+        {
+            let mut ast = self
+                .conn
+                .prepare("SELECT effect_id, next_state FROM effect_audit_log")
+                .map_err(|e| format!("verify_on_open audit scan: {e}"))?;
+            for row in ast
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("verify_on_open audit query: {e}"))?
+            {
+                let (eid, next_state) = row.map_err(|e| format!("verify_on_open audit row: {e}"))?;
+                audited_effects.insert(eid.clone());
+                if next_state == ARGS_ERASED_AUDIT_STATE {
+                    erased_effects.insert(eid);
+                }
+            }
+        }
         let mut rows_checked = 0usize;
         let mut st = self
             .conn
-            .prepare("SELECT effect_id, args_json, args_sha256 FROM effect_queue ORDER BY created_at ASC")
+            .prepare("SELECT effect_id, args_json, args_sha256, args_salt, args_erased FROM effect_queue ORDER BY created_at ASC")
             .map_err(|e| format!("verify_on_open prepare: {e}"))?;
-        let rows: Vec<(String, String, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        type QueueVerifyRow = (String, String, String, String, i64);
+        let rows: Vec<QueueVerifyRow> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .map_err(|e| format!("verify_on_open query: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("verify_on_open row: {e}"))?;
-        for (eid, args_json, stored_sha) in &rows {
+        for (eid, args_json, stored_sha, args_salt, args_erased) in &rows {
             rows_checked += 1;
-            if sha256_hex(args_json.as_bytes()) != *stored_sha {
+            if !audited_effects.contains(eid) {
+                return Err(format!("verify_on_open: unaudited effect_queue row {eid}"));
+            }
+            if *args_erased != 0 {
+                if !args_json.is_empty() || !args_salt.is_empty() || !erased_effects.contains(eid) {
+                    return Err(format!("verify_on_open: invalid args erasure state for {eid}"));
+                }
+            } else if args_salt.is_empty()
+                || compute_args_commitment(args_salt, args_json) != *stored_sha
+            {
                 return Err(format!("verify_on_open: args_sha256 mismatch for {eid}"));
             }
         }
@@ -1592,6 +2637,359 @@ mod ops_tests {
         assert!(chain.intact);
         assert_eq!(chain.total, 1);
         assert_eq!(ops.list_audit_receipts().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atk03_concurrent_wal_appends_preserve_contiguous_chain() {
+        let dir = std::env::temp_dir().join(format!("smk_wal_conc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+
+        let workers = 8usize;
+        let per_worker = 8usize;
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let root = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..per_worker {
+                    let item = WalWriteItem {
+                        op: "upsert".into(),
+                        doc_id: format!("w{w}_doc_{i}"),
+                        rel_path: format!("notes/w{w}_{i}.md"),
+                        parent_dir: "notes".into(),
+                        depth: 1,
+                        title: format!("Worker {w} Item {i}"),
+                        stage: "verified".into(),
+                        trust: "T".into(),
+                        privacy_class: "Zone0".into(),
+                        body_text: format!("Concurrent body payload w={w} i={i}"),
+                        tags: vec!["conc".into()],
+                        links: vec![],
+                    };
+                    append_wal_events(&root, &[item]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let expected_total = workers * per_worker;
+        let vrep = verify_wal_journal(&dir).unwrap();
+        assert!(vrep.intact, "expected intact WAL, got {:?}", vrep.error);
+        assert_eq!(vrep.entries, expected_total);
+        assert_eq!(vrep.last_seq, expected_total as u64);
+
+        let rrep = replay_wal_to_index(&dir).unwrap();
+        assert_eq!(rrep.events_replayed, expected_total);
+        assert_eq!(rrep.docs_indexed, expected_total);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atk03_dangling_lock_symlink_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("smk_wal_lock_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+        let lpath = wal_lock_path(&dir);
+        fs::create_dir_all(lpath.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("nonexistent_target"), &lpath).unwrap();
+
+        let item = WalWriteItem {
+            op: "upsert".into(),
+            doc_id: "doc_sym".into(),
+            rel_path: "notes/sym.md".into(),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: "Sym".into(),
+            stage: "verified".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: "Body".into(),
+            tags: vec![],
+            links: vec![],
+        };
+        assert!(append_wal_events(&dir, &[item]).is_err());
+        assert!(verify_wal_journal(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atk02_audit_hash_length_prefixed_and_binds_action_and_args() {
+        // Unambiguous length-prefixed framing prevents pipe-delimiter collisions.
+        let h1 = compute_audit_hash("GENESIS", "e1", "a|b", "sha", "NONE", "Proposed", "c", 10);
+        let h2 = compute_audit_hash("GENESIS", "e1", "a", "b|sha", "NONE", "Proposed", "c", 10);
+        assert_ne!(h1, h2);
+        let h3 = compute_audit_hash("GENESIS", "e1", "act", "sha", "NONE", "Proposed|x", "y", 10);
+        let h4 = compute_audit_hash("GENESIS", "e1", "act", "sha", "NONE", "Proposed", "x|y", 10);
+        assert_ne!(h3, h4);
+
+        let dir = std::env::temp_dir().join(format!("smk_atk02_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+        let db_path = ops_db_path(&dir);
+        let mut ops = OpsStore::open(&db_path).unwrap();
+        let orig_sha = ops
+            .propose_effect(
+                "eff_bind",
+                "idem_bind",
+                "inbox.read_local",
+                false,
+                r#"{"folder":"inbox"}"#,
+                "agent|pipe",
+            )
+            .unwrap();
+        ops.cancel_effect("eff_bind", "review_complete", "owner|pipe")
+            .unwrap();
+        assert!(ops.verify_chain().unwrap().intact);
+        ops.flush().unwrap();
+        drop(ops);
+
+        // Tamper 1: alter topic_action in effect_queue -> verify_chain MUST fail.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET topic_action = 'email.send_external' WHERE effect_id = 'eff_bind'",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_audit_chain().is_err());
+        drop(reopened);
+
+        // Restore topic_action, Tamper 2: alter args_json directly -> verify_chain MUST fail.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET topic_action = 'inbox.read_local', args_json = '{\"folder\":\"tampered\"}' WHERE effect_id = 'eff_bind'",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        drop(reopened);
+
+        // Tamper 3: forge BOTH args_json AND effect_queue.args_sha256 -> caught by audit binding.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let salt: String = conn
+                .query_row(
+                    "SELECT args_salt FROM effect_queue WHERE effect_id = 'eff_bind'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let forged_sha = compute_args_commitment(&salt, r#"{"folder":"tampered"}"#);
+            conn.execute(
+                "UPDATE effect_queue SET args_sha256 = ?1 WHERE effect_id = 'eff_bind'",
+                [forged_sha],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        drop(reopened);
+
+        // Tamper 4: forge effect_audit_log.args_sha256 too -> caught by entry_hash binding.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let forged_sha: String = conn
+                .query_row(
+                    "SELECT args_sha256 FROM effect_queue WHERE effect_id = 'eff_bind'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE effect_audit_log SET args_sha256 = ?1 WHERE effect_id = 'eff_bind'",
+                [forged_sha],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        drop(reopened);
+
+        // Tamper 5: spoof args_erased=1 without an ArgsErased receipt -> caught fail-closed.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_audit_log SET args_sha256 = ?1 WHERE effect_id = 'eff_bind'",
+                [&orig_sha],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET args_sha256 = ?1, args_json = '', args_salt = '', args_erased = 1 WHERE effect_id = 'eff_bind'",
+                [&orig_sha],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_on_open().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atk01_detached_wal_erasure_and_ops_args_erasure_preserve_chains() {
+        let dir = std::env::temp_dir().join(format!("smk_atk01_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+
+        let secret_body = "CLIENT_SECRET_PAYLOAD_9876543218_MUST_VANISH";
+        let item1 = WalWriteItem {
+            op: "upsert".into(),
+            doc_id: "keep_1".into(),
+            rel_path: "notes/keep.md".into(),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: "Retained Notice".into(),
+            stage: "verified".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: "Public retained policy alpha.".into(),
+            tags: vec!["policy".into()],
+            links: vec![],
+        };
+        let item2 = WalWriteItem {
+            op: "upsert".into(),
+            doc_id: "erase_2".into(),
+            rel_path: "notes/client.md".into(),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: "Client Intake".into(),
+            stage: "verified".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: secret_body.into(),
+            tags: vec!["client".into()],
+            links: vec![],
+        };
+        let item3_dup = WalWriteItem {
+            doc_id: "erase_3".into(),
+            rel_path: "notes/client2.md".into(),
+            ..item2.clone()
+        };
+
+        append_wal_events(&dir, &[item1, item2, item3_dup]).unwrap();
+
+        // 1. Plaintext body must NOT appear anywhere in events.jsonl even before erasure.
+        let wal_raw = fs::read_to_string(journal_file_path(&dir)).unwrap();
+        assert!(!wal_raw.contains(secret_body));
+
+        // 2. Identical plaintext bodies must produce distinct salted commitments.
+        let lines: Vec<WalEvent> = wal_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_ne!(lines[1].body_commitment, lines[2].body_commitment);
+
+        // 3. Tampering with a detached blob breaks verify_wal_journal fail-closed.
+        let blobs_db = wal_blobs_db_path(&dir);
+        {
+            let conn = Connection::open(&blobs_db).unwrap();
+            conn.execute(
+                "UPDATE wal_payload_blobs SET body_text = 'tampered' WHERE seq = 2",
+                [],
+            )
+            .unwrap();
+        }
+        let bad = verify_wal_journal(&dir).unwrap();
+        assert!(!bad.intact);
+        assert_eq!(bad.first_broken_seq, Some(2));
+        assert!(replay_wal_to_index(&dir).is_err());
+
+        // Restore detached blob before legitimate erasure.
+        {
+            let conn = Connection::open(&blobs_db).unwrap();
+            conn.execute(
+                "UPDATE wal_payload_blobs SET body_text = ?1 WHERE seq = 2",
+                [secret_body],
+            )
+            .unwrap();
+        }
+        assert!(verify_wal_journal(&dir).unwrap().intact);
+
+        // 4. Legally erase both seq 2 and seq 3 -> chain stays VALID, zero plaintext bytes left.
+        let er2 = erase_wal_payload(&dir, 2, "pipeda_client_request", "clinic-admin").unwrap();
+        assert_eq!(er2.seq, 4);
+        assert_eq!(er2.op, ERASE_WAL_OP);
+        let er3 = erase_wal_payload(&dir, 3, "pipeda_client_request", "clinic-admin").unwrap();
+        assert_eq!(er3.seq, 5);
+        assert!(erase_wal_payload(&dir, 2, "duplicate", "clinic-admin").is_err());
+
+        let vrep = verify_wal_journal(&dir).unwrap();
+        assert!(vrep.intact, "chain must stay intact after erasure: {:?}", vrep.error);
+        assert_eq!(vrep.entries, 5);
+        assert_eq!(vrep.erased_payloads, 2);
+
+        let wal_bytes = fs::read(journal_file_path(&dir)).unwrap();
+        let blobs_bytes = fs::read(&blobs_db).unwrap();
+        assert!(!String::from_utf8_lossy(&wal_bytes).contains(secret_body));
+        assert!(!String::from_utf8_lossy(&blobs_bytes).contains(secret_body));
+
+        // 5. Empty-DB crash replay rebuilds only non-erased docs and never resurrects erased text.
+        let idx_db = crate::index::index_db_path(&dir);
+        let _ = fs::remove_file(&idx_db);
+        let rrep = replay_wal_to_index(&dir).unwrap();
+        assert_eq!(rrep.events_replayed, 5);
+        assert_eq!(rrep.docs_indexed, 1);
+        let idx_bytes = fs::read(&idx_db).unwrap();
+        assert!(!String::from_utf8_lossy(&idx_bytes).contains(secret_body));
+
+        let eng = crate::index::RamEngine::load(&dir).unwrap();
+        let res = eng.search_fast("alpha", 10, None, None, None).unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].doc_id, "keep_1");
+
+        // 6. OpsStore effect args erasure preserves audit chain and scrubs ops.sqlite bytes.
+        let ops_path = ops_db_path(&dir);
+        let mut ops = OpsStore::open(&ops_path).unwrap();
+        let args_secret = "OPS_ARGS_CLIENT_MARKER_Z9Y8X7";
+        ops.propose_effect(
+            "eff_erase_1",
+            "idem_erase_1",
+            "email.send_external",
+            true,
+            &format!(r#"{{"note":"{args_secret}"}}"#),
+            "inbox-agent",
+        )
+        .unwrap();
+        // Cannot erase args while still Proposed (non-terminal).
+        assert!(ops
+            .erase_effect_args("eff_erase_1", "too_early", "clinic-admin")
+            .is_err());
+        ops.cancel_effect("eff_erase_1", "denied", "clinic-reviewer")
+            .unwrap();
+        ops.erase_effect_args("eff_erase_1", "gdpr_art17", "clinic-admin")
+            .unwrap();
+
+        let chain = ops.verify_chain().unwrap();
+        assert!(chain.intact);
+        assert_eq!(chain.total, 3);
+        assert_eq!(chain.verified_prefix, 3);
+        assert!(ops.verify_on_open().unwrap().chain_verified);
+        ops.flush().unwrap();
+        drop(ops);
+
+        let ops_bytes = fs::read(&ops_path).unwrap();
+        assert!(!String::from_utf8_lossy(&ops_bytes).contains(args_secret));
+        let ops_wal = PathBuf::from(format!("{}-wal", ops_path.display()));
+        if ops_wal.exists() {
+            let wal_b = fs::read(&ops_wal).unwrap();
+            assert!(!String::from_utf8_lossy(&wal_b).contains(args_secret));
+        }
+
+        let reopened = OpsStore::open(&ops_path).unwrap();
+        assert!(reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_on_open().unwrap().chain_verified);
         let _ = fs::remove_dir_all(&dir);
     }
 }
