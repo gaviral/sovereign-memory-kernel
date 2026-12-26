@@ -7,8 +7,9 @@ use sovereign_memory_kernel::bitemporal::{
 use sovereign_memory_kernel::embed::EmbedMode;
 use sovereign_memory_kernel::index::{reindex_vault, RamEngine};
 use sovereign_memory_kernel::ops::{
-    append_wal_events, erase_wal_payload, journal_file_path, ops_db_path, replay_wal_to_index,
-    verify_wal_journal, wal_blobs_db_path, OpsStore, WalWriteItem,
+    append_wal_events, complete_pending_wal_erasures, compute_erasure_payload_commitment,
+    compute_wal_event_hash, erase_wal_payload, journal_file_path, ops_db_path, replay_wal_to_index,
+    verify_wal_journal, wal_blobs_db_path, OpsStore, WalEvent, WalWriteItem,
 };
 use sovereign_memory_kernel::safety::{
     reject_cloud_sync_path, reject_fenced_path, scan_privacy, verify_ollama_local_with_env,
@@ -538,8 +539,196 @@ fn integration_erasure_safe_wal_and_bound_effect_receipts() {
     assert_eq!(receipts.len(), 3);
     assert_eq!(receipts[0].topic_action, "email.send_external");
     assert!(!receipts[0].args_sha256.is_empty());
+    assert!(receipts[0].irreversible);
     assert!(ops.verify_chain().unwrap().intact);
     assert!(ops.verify_on_open().unwrap().chain_verified);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn integration_p1_atomicity_and_audit_binding_regressions() {
+    let dir = tmp_workspace("p1_regressions");
+    init_vault_layout(&dir).unwrap();
+
+    // P1 #2: reserved erase_payload op rejected by append_wal_events.
+    let reserved = WalWriteItem {
+        op: "erase_payload".into(),
+        doc_id: "x".into(),
+        rel_path: "notes/x.md".into(),
+        parent_dir: "notes".into(),
+        depth: 1,
+        title: "X".into(),
+        stage: "verified".into(),
+        trust: "T".into(),
+        privacy_class: "Zone0".into(),
+        body_text: "body".into(),
+        tags: vec![],
+        links: vec![],
+    };
+    assert!(append_wal_events(&dir, &[reserved]).is_err());
+
+    // P1 #1: crash between receipt fullfsync and blobs.sqlite scrub is recoverable without bricking.
+    let secret = "INTEG_CRASH_ERASE_SECRET_554433";
+    append_wal_events(
+        &dir,
+        &[
+            WalWriteItem {
+                op: "upsert".into(),
+                doc_id: "keep".into(),
+                rel_path: "notes/keep.md".into(),
+                parent_dir: "notes".into(),
+                depth: 1,
+                title: "Retained".into(),
+                stage: "canonical".into(),
+                trust: "T".into(),
+                privacy_class: "Zone0".into(),
+                body_text: "Retained public notice.".into(),
+                tags: vec![],
+                links: vec![],
+            },
+            WalWriteItem {
+                op: "upsert".into(),
+                doc_id: "drop_me".into(),
+                rel_path: "notes/drop.md".into(),
+                parent_dir: "notes".into(),
+                depth: 1,
+                title: "Ephemeral".into(),
+                stage: "verified".into(),
+                trust: "T".into(),
+                privacy_class: "Zone0".into(),
+                body_text: secret.into(),
+                tags: vec![],
+                links: vec![],
+            },
+        ],
+    )
+    .unwrap();
+    let jpath = journal_file_path(&dir);
+    let events: Vec<WalEvent> = fs::read_to_string(&jpath)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let target = events[1].clone();
+    let blob_id = target.body_blob_id.clone().unwrap();
+    let reason = "clinic-admin:crash_window";
+    let payload_sha256 =
+        compute_erasure_payload_commitment(target.seq, &blob_id, &target.body_commitment, reason);
+    let event_hash = compute_wal_event_hash(
+        &target.event_hash,
+        3,
+        "erase_payload",
+        &target.doc_id,
+        &target.rel_path,
+        &payload_sha256,
+    );
+    let receipt = WalEvent {
+        seq: 3,
+        ts_utc: "2026-12-26T00:00:00Z".into(),
+        op: "erase_payload".into(),
+        doc_id: target.doc_id,
+        rel_path: target.rel_path,
+        parent_dir: target.parent_dir,
+        depth: target.depth,
+        title: "[ERASED]".into(),
+        stage: target.stage,
+        trust: target.trust,
+        privacy_class: target.privacy_class,
+        body_text: String::new(),
+        body_commitment: target.body_commitment,
+        body_blob_id: None,
+        payload_erased: true,
+        erased_target_seq: Some(2),
+        erased_blob_id: Some(blob_id),
+        erasure_reason: Some(reason.into()),
+        tags: vec![],
+        links: vec![],
+        payload_sha256,
+        prev_hash: target.event_hash,
+        event_hash,
+    };
+    let mut f = fs::OpenOptions::new().append(true).open(&jpath).unwrap();
+    serde_json::to_writer(&mut f, &receipt).unwrap();
+    std::io::Write::write_all(&mut f, b"\n").unwrap();
+    f.sync_all().unwrap();
+
+    // Still strictly fail-closed before recovery.
+    assert!(!verify_wal_journal(&dir).unwrap().intact);
+    assert!(replay_wal_to_index(&dir).is_err());
+
+    // Explicit recovery completes scrub and restores valid replay.
+    assert_eq!(complete_pending_wal_erasures(&dir).unwrap(), 1);
+    assert!(verify_wal_journal(&dir).unwrap().intact);
+    assert!(!String::from_utf8_lossy(&fs::read(wal_blobs_db_path(&dir)).unwrap()).contains(secret));
+    let rrep = replay_wal_to_index(&dir).unwrap();
+    assert_eq!(rrep.docs_indexed, 1);
+
+    // P1 #3, #4, #5 on OpsStore.
+    let db_path = ops_db_path(&dir);
+    let mut ops = OpsStore::open(&db_path).unwrap();
+    let args = r#"{"msg":"INTEG_OPS_SECRET"}"#;
+    ops.propose_effect("e_reg", "k_reg", "email.send_external", true, args, "agent")
+        .unwrap();
+    ops.flush().unwrap();
+    drop(ops);
+
+    // P1 #5: flipping state='Approved' and irreversible=0 fails both verifiers.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE effect_queue SET state = 'Approved', irreversible = 0 WHERE effect_id = 'e_reg'",
+            [],
+        )
+        .unwrap();
+    }
+    let reopened = OpsStore::open(&db_path).unwrap();
+    assert!(!reopened.verify_chain().unwrap().intact);
+    assert!(reopened.verify_on_open().is_err());
+    drop(reopened);
+
+    // Restore original row and save salt/sha for P1 #3.
+    let (salt, sha): (String, String) = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE effect_queue SET state = 'Proposed', irreversible = 1 WHERE effect_id = 'e_reg'",
+            [],
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT args_salt, args_sha256 FROM effect_queue WHERE effect_id = 'e_reg'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+
+    let mut ops = OpsStore::open(&db_path).unwrap();
+    ops.cancel_effect("e_reg", "denied", "reviewer").unwrap();
+
+    // P1 #4: reader holding snapshot makes erase_effect_args fail loudly instead of Ok(()).
+    {
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN; SELECT COUNT(*) FROM effect_queue;").unwrap();
+        let err = ops.erase_effect_args("e_reg", "pipeda", "admin").unwrap_err();
+        assert!(err.contains("wal_checkpoint_incomplete"), "got: {err}");
+        reader.execute_batch("ROLLBACK;").unwrap();
+    }
+    drop(ops);
+
+    // P1 #3: restoring args_erased=0 after ArgsErased receipt fails both verifiers.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE effect_queue SET args_json = ?1, args_salt = ?2, args_sha256 = ?3, args_erased = 0 WHERE effect_id = 'e_reg'",
+            rusqlite::params![args, salt, sha],
+        )
+        .unwrap();
+    }
+    let reopened = OpsStore::open(&db_path).unwrap();
+    assert!(!reopened.verify_chain().unwrap().intact);
+    assert!(reopened.verify_on_open().is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

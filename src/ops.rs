@@ -36,7 +36,7 @@ pub fn wal_lock_path(root: &Path) -> PathBuf {
 pub const WAL_SIZE_WARN_BYTES: u64 = 10 * 1024 * 1024;
 pub const DOTKERNEL_STATE_SUBDIRS: &[&str] = &["journal", "state", "cache", "locks"];
 const BATCH_WINDOW_MS: i64 = 15;
-const AUDIT_HASH_DOMAIN: &str = "smk.audit.v2";
+const AUDIT_HASH_DOMAIN: &str = "smk.audit.v3";
 const WAL_HASH_DOMAIN: &str = "smk.wal.v2";
 const BODY_COMMITMENT_DOMAIN: &str = "smk.body_commitment.v1";
 const PAYLOAD_COMMITMENT_DOMAIN: &str = "smk.payload.v2";
@@ -99,18 +99,19 @@ fn reject_sqlite_sidecars(db_path: &Path) -> Result<(), String> {
     let base = db_path.as_os_str().to_string_lossy();
     reject_non_regular_if_exists(Path::new(&format!("{base}-wal")))?;
     reject_non_regular_if_exists(Path::new(&format!("{base}-shm")))?;
+    reject_non_regular_if_exists(Path::new(&format!("{base}-journal")))?;
     Ok(())
 }
 
 #[cfg(unix)]
-fn enforce_mode_0600(path: &Path) -> Result<(), String> {
+fn enforce_mode_0600_file(file: &File, path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("fchmod 0600 {}: {e}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn enforce_mode_0600(_path: &Path) -> Result<(), String> {
+fn enforce_mode_0600_file(_file: &File, _path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -134,43 +135,44 @@ struct WalLockGuard {
     file: File,
 }
 
+fn open_wal_lock_file(root: &Path) -> Result<File, String> {
+    let lpath = wal_lock_path(root);
+    if let Some(parent) = lpath.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    reject_non_regular_if_exists(&lpath)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = opts
+        .open(&lpath)
+        .map_err(|e| format!("open wal lock {}: {e}", lpath.display()))?;
+    enforce_mode_0600_file(&file, &lpath)?;
+    Ok(file)
+}
+
 impl WalLockGuard {
     fn exclusive(root: &Path) -> Result<Self, String> {
         reject_cloud_sync_path(root)?;
         reject_fenced_path(root)?;
-        let lpath = wal_lock_path(root);
-        if let Some(parent) = lpath.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        reject_non_regular_if_exists(&lpath)?;
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
-        }
-        let file = opts
-            .open(&lpath)
-            .map_err(|e| format!("open wal lock {}: {e}", lpath.display()))?;
-        enforce_mode_0600(&lpath)?;
+        let file = open_wal_lock_file(root)?;
         #[cfg(unix)]
         flock_fd(&file, libc::LOCK_EX)?;
         Ok(Self { file })
     }
 
-    fn shared_if_present(root: &Path) -> Result<Option<Self>, String> {
+    fn shared(root: &Path) -> Result<Option<Self>, String> {
         reject_cloud_sync_path(root)?;
         reject_fenced_path(root)?;
-        let lpath = wal_lock_path(root);
-        match fs::symlink_metadata(&lpath) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("lstat wal lock {}: {e}", lpath.display())),
-            Ok(_) => {}
+        if !root.exists() {
+            return Ok(None);
         }
-        reject_non_regular_if_exists(&lpath)?;
-        let file = open_readonly_nofollow(&lpath)?;
+        let file = open_wal_lock_file(root)?;
         #[cfg(unix)]
         flock_fd(&file, libc::LOCK_SH)?;
         Ok(Some(Self { file }))
@@ -376,10 +378,22 @@ fn open_wal_blobs_db_rw(root: &Path) -> Result<Connection, String> {
     fs::create_dir_all(&jdir).map_err(|e| format!("mkdir {}: {e}", jdir.display()))?;
     let bpath = wal_blobs_db_path(root);
     reject_sqlite_sidecars(&bpath)?;
+    {
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        let bf = opts
+            .open(&bpath)
+            .map_err(|e| format!("open wal blobs fd {}: {e}", bpath.display()))?;
+        enforce_mode_0600_file(&bf, &bpath)?;
+    }
     let conn = Connection::open(&bpath)
         .map_err(|e| format!("open wal blobs db {}: {e}", bpath.display()))?;
     let _ = check_sqlite_version(&conn)?;
-    enforce_mode_0600(&bpath)?;
     conn.execute_batch(
         "PRAGMA journal_mode = DELETE;
          PRAGMA synchronous = FULL;
@@ -442,6 +456,7 @@ struct VerifiedWalLoad {
     events: Vec<WalEvent>,
     erased_seqs: HashSet<u64>,
     blobs: HashMap<String, DetachedBlobRow>,
+    pending_erased_blobs: Vec<String>,
 }
 
 fn broken_wal_load(
@@ -466,10 +481,18 @@ fn broken_wal_load(
         events: Vec::new(),
         erased_seqs,
         blobs: HashMap::new(),
+        pending_erased_blobs: Vec::new(),
     }
 }
 
 fn verify_and_load_wal_unlocked(root: &Path) -> Result<VerifiedWalLoad, String> {
+    verify_and_load_wal_inner(root, false)
+}
+
+fn verify_and_load_wal_inner(
+    root: &Path,
+    allow_pending_erased_blobs: bool,
+) -> Result<VerifiedWalLoad, String> {
     reject_cloud_sync_path(root)?;
     reject_fenced_path(root)?;
     let path = journal_file_path(root);
@@ -488,6 +511,7 @@ fn verify_and_load_wal_unlocked(root: &Path) -> Result<VerifiedWalLoad, String> 
                 events: Vec::new(),
                 erased_seqs: HashSet::new(),
                 blobs: HashMap::new(),
+                pending_erased_blobs: Vec::new(),
             });
         }
         Err(e) => return Err(format!("lstat wal {}: {e}", path.display())),
@@ -714,6 +738,7 @@ fn verify_and_load_wal_unlocked(root: &Path) -> Result<VerifiedWalLoad, String> 
 
     let last_ok_seq = expected_seq.saturating_sub(1);
     let blobs = load_wal_blobs_readonly(root)?;
+    let mut pending_erased_blobs = Vec::new();
     for ev in &events {
         if ev.op == ERASE_WAL_OP {
             continue;
@@ -721,14 +746,18 @@ fn verify_and_load_wal_unlocked(root: &Path) -> Result<VerifiedWalLoad, String> 
         let blob_id = ev.body_blob_id.as_deref().unwrap_or("");
         if erased_seqs.contains(&ev.seq) {
             if blobs.contains_key(blob_id) {
-                return Ok(broken_wal_load(
-                    entries,
-                    last_ok_seq,
-                    expected_prev,
-                    erased_seqs,
-                    ev.seq,
-                    format!("erased detached blob still present on disk at seq {}", ev.seq),
-                ));
+                if allow_pending_erased_blobs {
+                    pending_erased_blobs.push(blob_id.to_string());
+                } else {
+                    return Ok(broken_wal_load(
+                        entries,
+                        last_ok_seq,
+                        expected_prev,
+                        erased_seqs,
+                        ev.seq,
+                        format!("erased detached blob still present on disk at seq {}", ev.seq),
+                    ));
+                }
             }
             continue;
         }
@@ -768,12 +797,13 @@ fn verify_and_load_wal_unlocked(root: &Path) -> Result<VerifiedWalLoad, String> 
         events,
         erased_seqs,
         blobs,
+        pending_erased_blobs,
     })
 }
 
 /// Verify the append-only chained SHA-256 WAL journal at `<root>/.kernel/journal/events.jsonl`.
 pub fn verify_wal_journal(root: &Path) -> Result<WalVerifyReport, String> {
-    let _wal_lock = WalLockGuard::shared_if_present(root)?;
+    let _wal_lock = WalLockGuard::shared(root)?;
     Ok(verify_and_load_wal_unlocked(root)?.report)
 }
 
@@ -785,6 +815,13 @@ pub fn verify_wal_journal(root: &Path) -> Result<WalVerifyReport, String> {
 pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent, String> {
     if items.is_empty() {
         return Err("append_wal_events requires at least one item".into());
+    }
+    for item in items {
+        if item.op == ERASE_WAL_OP {
+            return Err(format!(
+                "wal_reserved_op_disallowed: use erase_wal_payload instead of op '{ERASE_WAL_OP}'"
+            ));
+        }
     }
     reject_cloud_sync_path(root)?;
     reject_fenced_path(root)?;
@@ -930,11 +967,75 @@ pub fn append_wal_events(root: &Path, items: &[WalWriteItem]) -> Result<WalEvent
         }
     }
 
-    Ok(prepared_events.pop().unwrap())
+    prepared_events
+        .pop()
+        .ok_or_else(|| "wal_append_internal_empty".to_string())
+}
+
+fn scrub_erased_wal_blobs(
+    root: &Path,
+    blob_ids: &[String],
+    force_vacuum: bool,
+) -> Result<usize, String> {
+    let bpath = wal_blobs_db_path(root);
+    if blob_ids.is_empty() && !force_vacuum {
+        match fs::symlink_metadata(&bpath) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("lstat wal blobs db {}: {e}", bpath.display())),
+            Ok(_) => {}
+        }
+    }
+    let blob_conn = open_wal_blobs_db_rw(root)?;
+    let mut deleted = 0usize;
+    if !blob_ids.is_empty() {
+        let tx = ImmediateTx::begin(&blob_conn)?;
+        for blob_id in blob_ids {
+            deleted += blob_conn
+                .execute(
+                    "DELETE FROM wal_payload_blobs WHERE blob_id = ?1",
+                    params![blob_id],
+                )
+                .map_err(|e| format!("delete erased wal blob {blob_id}: {e}"))?;
+        }
+        tx.commit()?;
+    }
+    let freelist: i64 = blob_conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .map_err(|e| format!("query wal blobs freelist_count: {e}"))?;
+    if force_vacuum || deleted > 0 || freelist > 0 {
+        blob_conn
+            .execute_batch("VACUUM;")
+            .map_err(|e| format!("vacuum wal blobs after erasure: {e}"))?;
+        drop(blob_conn);
+        let bf = open_readonly_nofollow(&bpath)?;
+        fullfsync_file(&bf)?;
+    }
+    Ok(deleted)
+}
+
+/// Complete any pending detached-blob deletions left behind if a prior `erase_wal_payload`
+/// crashed after `fullfsync`ing the `erase_payload` receipt in `events.jsonl`.
+/// Still fails closed on any chain corruption or non-erased blob mismatch.
+pub fn complete_pending_wal_erasures(root: &Path) -> Result<usize, String> {
+    reject_cloud_sync_path(root)?;
+    reject_fenced_path(root)?;
+    let _wal_lock = WalLockGuard::exclusive(root)?;
+    let loaded = verify_and_load_wal_inner(root, true)?;
+    if !loaded.report.intact {
+        return Err(format!(
+            "wal_chain_corrupt: {}",
+            loaded.report.error.unwrap_or_else(|| "unknown error".into())
+        ));
+    }
+    let mut pending = loaded.pending_erased_blobs;
+    pending.sort();
+    pending.dedup();
+    scrub_erased_wal_blobs(root, &pending, false)
 }
 
 /// Cryptographically erase a detached WAL body payload and its 256-bit random salt while
 /// appending a hash-chained `erase_payload` receipt so `verify_wal_journal()` stays `VALID`.
+/// Idempotent across crashes between receipt `fullfsync` and `blobs.sqlite` scrubbing.
 pub fn erase_wal_payload(
     root: &Path,
     target_seq: u64,
@@ -951,7 +1052,7 @@ pub fn erase_wal_payload(
     reject_fenced_path(root)?;
 
     let _wal_lock = WalLockGuard::exclusive(root)?;
-    let loaded = verify_and_load_wal_unlocked(root)?;
+    let loaded = verify_and_load_wal_inner(root, true)?;
     if !loaded.report.intact {
         return Err(format!(
             "wal_chain_corrupt: {}",
@@ -966,13 +1067,28 @@ pub fn erase_wal_payload(
     if target.op == ERASE_WAL_OP {
         return Err(format!("cannot_erase_erasure_receipt: seq {target_seq}"));
     }
-    if loaded.erased_seqs.contains(&target_seq) {
-        return Err(format!("wal_payload_already_erased: seq {target_seq}"));
-    }
     let blob_id = target
         .body_blob_id
         .clone()
         .ok_or_else(|| format!("wal_target_missing_blob_id: seq {target_seq}"))?;
+    if loaded.erased_seqs.contains(&target_seq) {
+        if loaded.blobs.contains_key(&blob_id) {
+            let mut to_scrub = loaded.pending_erased_blobs;
+            to_scrub.push(blob_id);
+            to_scrub.sort();
+            to_scrub.dedup();
+            scrub_erased_wal_blobs(root, &to_scrub, true)?;
+            if let Some(existing_receipt) = loaded
+                .events
+                .into_iter()
+                .find(|ev| ev.op == ERASE_WAL_OP && ev.erased_target_seq == Some(target_seq))
+            {
+                return Ok(existing_receipt);
+            }
+            return Err(format!("wal_erasure_receipt_missing: seq {target_seq}"));
+        }
+        return Err(format!("wal_payload_already_erased: seq {target_seq}"));
+    }
 
     let seq = loaded
         .report
@@ -1039,26 +1155,12 @@ pub fn erase_wal_payload(
     writer.flush().map_err(|e| e.to_string())?;
     fullfsync_file(&file)?;
 
-    // Physically scrub the detached plaintext body and salt from blobs.sqlite.
-    let blob_conn = open_wal_blobs_db_rw(root)?;
-    {
-        let tx = ImmediateTx::begin(&blob_conn)?;
-        blob_conn
-            .execute(
-                "DELETE FROM wal_payload_blobs WHERE blob_id = ?1",
-                params![blob_id],
-            )
-            .map_err(|e| format!("delete erased wal blob: {e}"))?;
-        tx.commit()?;
-    }
-    blob_conn
-        .execute_batch("VACUUM;")
-        .map_err(|e| format!("vacuum wal blobs after erasure: {e}"))?;
-    drop(blob_conn);
-    let bpath = wal_blobs_db_path(root);
-    if let Ok(bf) = open_readonly_nofollow(&bpath) {
-        fullfsync_file(&bf)?;
-    }
+    // Physically scrub the detached plaintext body and salt (plus any prior pending erasures).
+    let mut to_scrub = loaded.pending_erased_blobs;
+    to_scrub.push(blob_id);
+    to_scrub.sort();
+    to_scrub.dedup();
+    scrub_erased_wal_blobs(root, &to_scrub, true)?;
 
     Ok(erasure_ev)
 }
@@ -1068,7 +1170,7 @@ pub fn erase_wal_payload(
 pub fn replay_wal_to_index(root: &Path) -> Result<WalReplayReport, String> {
     let t0 = std::time::Instant::now();
     reject_cloud_sync_path(root)?;
-    let _wal_lock = WalLockGuard::shared_if_present(root)?;
+    let _wal_lock = WalLockGuard::shared(root)?;
     let loaded = verify_and_load_wal_unlocked(root)?;
     if !loaded.report.intact {
         return Err(format!(
@@ -1392,6 +1494,7 @@ pub struct AuditReceiptRow {
     pub seq: i64,
     pub effect_id: String,
     pub topic_action: String,
+    pub irreversible: bool,
     pub args_sha256: String,
     pub prev_state: String,
     pub next_state: String,
@@ -1444,12 +1547,13 @@ pub fn compute_args_commitment(salt_hex: &str, args_json: &str) -> String {
 }
 
 /// Compute the unambiguous length-prefixed SHA-256 audit chain digest binding
-/// `topic_action` and `args_sha256` alongside state transition metadata (ATK-02 fix).
+/// `topic_action`, `irreversible`, and `args_sha256` alongside state transition metadata (ATK-02 fix).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_audit_hash(
     prev_hash: &str,
     effect_id: &str,
     topic_action: &str,
+    irreversible: bool,
     args_sha256: &str,
     prev_state: &str,
     next_state: &str,
@@ -1461,6 +1565,7 @@ pub fn compute_audit_hash(
     write_lp_field(&mut hasher, prev_hash);
     write_lp_field(&mut hasher, effect_id);
     write_lp_field(&mut hasher, topic_action);
+    write_lp_field(&mut hasher, if irreversible { "1" } else { "0" });
     write_lp_field(&mut hasher, args_sha256);
     write_lp_field(&mut hasher, prev_state);
     write_lp_field(&mut hasher, next_state);
@@ -1490,6 +1595,20 @@ fn ensure_column_exists(
     Ok(())
 }
 
+fn strict_wal_checkpoint_truncate(conn: &Connection, context: &str) -> Result<(), String> {
+    let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| format!("{context}: wal_checkpoint(TRUNCATE) failed: {e}"))?;
+    if busy != 0 || log_frames != checkpointed {
+        return Err(format!(
+            "{context}: wal_checkpoint_incomplete (busy={busy}, log={log_frames}, checkpointed={checkpointed})"
+        ));
+    }
+    Ok(())
+}
+
 fn append_audit_conn(
     conn: &Connection,
     eid: &str,
@@ -1498,13 +1617,16 @@ fn append_audit_conn(
     actor: &str,
     ts: i64,
 ) -> Result<(), String> {
-    let (topic_action, args_sha256): (String, String) = conn
+    let (topic_action, irrev_i64, args_sha256): (String, i64, String) = conn
         .query_row(
-            "SELECT topic_action, args_sha256 FROM effect_queue WHERE effect_id = ?1",
+            "SELECT topic_action, irreversible, args_sha256 FROM effect_queue WHERE effect_id = ?1",
             [eid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| format!("read effect metadata for audit {eid}: {e}"))?;
+    if irrev_i64 != 0 && irrev_i64 != 1 {
+        return Err(format!("invalid irreversible flag {irrev_i64} for {eid}"));
+    }
     let prev_h: String = match conn.query_row(
         "SELECT entry_hash FROM effect_audit_log ORDER BY seq DESC LIMIT 1",
         [],
@@ -1518,6 +1640,7 @@ fn append_audit_conn(
         &prev_h,
         eid,
         &topic_action,
+        irrev_i64 == 1,
         &args_sha256,
         prev_s,
         next_s,
@@ -1525,11 +1648,12 @@ fn append_audit_conn(
         ts,
     );
     conn.execute(
-        "INSERT INTO effect_audit_log(effect_id, topic_action, args_sha256, prev_state, next_state, actor, ts, prev_hash, entry_hash)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO effect_audit_log(effect_id, topic_action, irreversible, args_sha256, prev_state, next_state, actor, ts, prev_hash, entry_hash)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
             eid,
             topic_action,
+            irrev_i64,
             args_sha256,
             prev_s,
             next_s,
@@ -1592,6 +1716,7 @@ impl OpsStore {
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  effect_id TEXT NOT NULL REFERENCES effect_queue(effect_id),
                  topic_action TEXT NOT NULL DEFAULT '',
+                 irreversible INTEGER NOT NULL DEFAULT 0 CHECK(irreversible IN (0,1)),
                  args_sha256 TEXT NOT NULL DEFAULT '',
                  prev_state TEXT NOT NULL,
                  next_state TEXT NOT NULL,
@@ -1622,6 +1747,12 @@ impl OpsStore {
             "effect_audit_log",
             "topic_action",
             "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column_exists(
+            &conn,
+            "effect_audit_log",
+            "irreversible",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(irreversible IN (0,1))",
         )?;
         ensure_column_exists(
             &conn,
@@ -1988,11 +2119,12 @@ impl OpsStore {
         )?;
         tx.commit()?;
         // Truncate WAL and VACUUM under PRAGMA secure_delete=ON to scrub freed pages on disk.
+        // Fail closed if a concurrent reader blocks checkpointing (busy != 0 or incomplete).
+        strict_wal_checkpoint_truncate(&self.conn, "erase_effect_args pre-vacuum")?;
         self.conn
-            .execute_batch(
-                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
-            )
+            .execute_batch("VACUUM;")
             .map_err(|e| format!("scrub ops db after args erasure: {e}"))?;
+        strict_wal_checkpoint_truncate(&self.conn, "erase_effect_args post-vacuum")?;
         self.pending = 0;
         Ok(())
     }
@@ -2001,8 +2133,8 @@ impl OpsStore {
         let mut st = self
             .conn
             .prepare(
-                "SELECT a.seq, a.effect_id, a.topic_action, a.args_sha256, a.prev_state, a.next_state, a.actor, a.ts, a.prev_hash, a.entry_hash,
-                        q.topic_action, q.args_sha256, q.args_json, q.args_salt, q.args_erased
+                "SELECT a.seq, a.effect_id, a.topic_action, a.irreversible, a.args_sha256, a.prev_state, a.next_state, a.actor, a.ts, a.prev_hash, a.entry_hash,
+                        q.topic_action, q.state, q.irreversible, q.args_sha256, q.args_json, q.args_salt, q.args_erased
                  FROM effect_audit_log a
                  LEFT JOIN effect_queue q ON q.effect_id = a.effect_id
                  ORDER BY a.seq ASC",
@@ -2012,6 +2144,7 @@ impl OpsStore {
             seq: i64,
             effect_id: String,
             a_action: String,
+            a_irreversible: i64,
             a_args_sha: String,
             prev_state: String,
             next_state: String,
@@ -2020,6 +2153,8 @@ impl OpsStore {
             prev_hash: String,
             entry_hash: String,
             q_action: Option<String>,
+            q_state: Option<String>,
+            q_irreversible: Option<i64>,
             q_args_sha: Option<String>,
             q_args_json: Option<String>,
             q_args_salt: Option<String>,
@@ -2031,18 +2166,21 @@ impl OpsStore {
                     seq: r.get(0)?,
                     effect_id: r.get(1)?,
                     a_action: r.get(2)?,
-                    a_args_sha: r.get(3)?,
-                    prev_state: r.get(4)?,
-                    next_state: r.get(5)?,
-                    actor: r.get(6)?,
-                    ts: r.get(7)?,
-                    prev_hash: r.get(8)?,
-                    entry_hash: r.get(9)?,
-                    q_action: r.get(10)?,
-                    q_args_sha: r.get(11)?,
-                    q_args_json: r.get(12)?,
-                    q_args_salt: r.get(13)?,
-                    q_args_erased: r.get(14)?,
+                    a_irreversible: r.get(3)?,
+                    a_args_sha: r.get(4)?,
+                    prev_state: r.get(5)?,
+                    next_state: r.get(6)?,
+                    actor: r.get(7)?,
+                    ts: r.get(8)?,
+                    prev_hash: r.get(9)?,
+                    entry_hash: r.get(10)?,
+                    q_action: r.get(11)?,
+                    q_state: r.get(12)?,
+                    q_irreversible: r.get(13)?,
+                    q_args_sha: r.get(14)?,
+                    q_args_json: r.get(15)?,
+                    q_args_salt: r.get(16)?,
+                    q_args_erased: r.get(17)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -2053,6 +2191,7 @@ impl OpsStore {
         let mut expected_prev = "GENESIS".to_string();
         let mut verified_prefix = 0usize;
         let mut verified_erased_effects: HashSet<String> = HashSet::new();
+        let mut latest_state_by_effect: HashMap<String, String> = HashMap::new();
 
         for row in &rows {
             if row.prev_hash != expected_prev {
@@ -2071,9 +2210,11 @@ impl OpsStore {
                     )),
                 ));
             }
-            let (Some(q_action), Some(q_args_sha)) =
-                (row.q_action.as_deref(), row.q_args_sha.as_deref())
-            else {
+            let (Some(q_action), Some(q_irrev), Some(q_args_sha)) = (
+                row.q_action.as_deref(),
+                row.q_irreversible,
+                row.q_args_sha.as_deref(),
+            ) else {
                 return Ok((
                     TamperLocateResult {
                         verified_prefix,
@@ -2105,6 +2246,25 @@ impl OpsStore {
                     )),
                 ));
             }
+            if !matches!(row.a_irreversible, 0 | 1)
+                || !matches!(q_irrev, 0 | 1)
+                || row.a_irreversible != q_irrev
+            {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: Some(row.a_irreversible.to_string()),
+                        actual_hash: Some(q_irrev.to_string()),
+                        intact: false,
+                    },
+                    Some(format!(
+                        "audit_irreversible_mismatch at seq={} for {}",
+                        row.seq, row.effect_id
+                    )),
+                ));
+            }
             if !is_valid_sha256_hex(&row.a_args_sha) || row.a_args_sha != q_args_sha {
                 return Ok((
                     TamperLocateResult {
@@ -2125,6 +2285,7 @@ impl OpsStore {
                 &row.prev_hash,
                 &row.effect_id,
                 &row.a_action,
+                row.a_irreversible == 1,
                 &row.a_args_sha,
                 &row.prev_state,
                 &row.next_state,
@@ -2146,16 +2307,36 @@ impl OpsStore {
             }
             if row.next_state == ARGS_ERASED_AUDIT_STATE {
                 verified_erased_effects.insert(row.effect_id.clone());
+            } else {
+                latest_state_by_effect.insert(row.effect_id.clone(), row.next_state.clone());
             }
             expected_prev = row.entry_hash.clone();
             verified_prefix += 1;
         }
 
-        // Phase 2: Verify effect_queue payload commitment or valid erasure for every audited effect.
+        // Phase 2: Verify effect_queue state and payload commitment (or bidirectional erasure).
         let mut checked_effects: HashSet<String> = HashSet::new();
         for (idx, row) in rows.iter().enumerate() {
             if !checked_effects.insert(row.effect_id.clone()) {
                 continue;
+            }
+            let q_state = row.q_state.as_deref().unwrap_or("");
+            let expected_state = latest_state_by_effect.get(&row.effect_id);
+            if expected_state.map(String::as_str) != Some(q_state) {
+                return Ok((
+                    TamperLocateResult {
+                        verified_prefix: idx,
+                        total,
+                        first_broken_seq: Some(row.seq),
+                        expected_hash: expected_state.cloned(),
+                        actual_hash: Some(q_state.to_string()),
+                        intact: false,
+                    },
+                    Some(format!(
+                        "audit_state_mismatch at seq={} for {}: expected {:?}, got {}",
+                        row.seq, row.effect_id, expected_state, q_state
+                    )),
+                ));
             }
             let q_args_sha = row.q_args_sha.as_deref().unwrap_or("");
             let q_args_json = row.q_args_json.as_deref().unwrap_or("");
@@ -2182,6 +2363,22 @@ impl OpsStore {
                     ));
                 }
             } else {
+                if verified_erased_effects.contains(&row.effect_id) {
+                    return Ok((
+                        TamperLocateResult {
+                            verified_prefix: idx,
+                            total,
+                            first_broken_seq: Some(row.seq),
+                            expected_hash: Some(ARGS_ERASED_AUDIT_STATE.to_string()),
+                            actual_hash: Some("args_erased=0".to_string()),
+                            intact: false,
+                        },
+                        Some(format!(
+                            "audit_erased_receipt_with_unerased_row at seq={} for {}",
+                            row.seq, row.effect_id
+                        )),
+                    ));
+                }
                 if q_args_salt.is_empty() {
                     return Ok((
                         TamperLocateResult {
@@ -2253,7 +2450,7 @@ impl OpsStore {
         let mut st = self
             .conn
             .prepare(
-                "SELECT seq, effect_id, topic_action, args_sha256, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
+                "SELECT seq, effect_id, topic_action, irreversible, args_sha256, prev_state, next_state, actor, ts, prev_hash, entry_hash FROM effect_audit_log ORDER BY seq ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = st
@@ -2262,13 +2459,14 @@ impl OpsStore {
                     seq: r.get(0)?,
                     effect_id: r.get(1)?,
                     topic_action: r.get(2)?,
-                    args_sha256: r.get(3)?,
-                    prev_state: r.get(4)?,
-                    next_state: r.get(5)?,
-                    actor: r.get(6)?,
-                    ts: r.get(7)?,
-                    prev_hash: r.get(8)?,
-                    entry_hash: r.get(9)?,
+                    irreversible: r.get::<_, i64>(3)? == 1,
+                    args_sha256: r.get(4)?,
+                    prev_state: r.get(5)?,
+                    next_state: r.get(6)?,
+                    actor: r.get(7)?,
+                    ts: r.get(8)?,
+                    prev_hash: r.get(9)?,
+                    entry_hash: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -2338,42 +2536,85 @@ impl OpsStore {
             .map_err(|e| format!("verify_on_open: audit chain verification failed: {e}"))?;
         let mut audited_effects: HashSet<String> = HashSet::new();
         let mut erased_effects: HashSet<String> = HashSet::new();
+        let mut latest_state_by_effect: HashMap<String, String> = HashMap::new();
+        let mut irrev_by_effect: HashMap<String, i64> = HashMap::new();
         {
             let mut ast = self
                 .conn
-                .prepare("SELECT effect_id, next_state FROM effect_audit_log")
+                .prepare("SELECT effect_id, next_state, irreversible FROM effect_audit_log ORDER BY seq ASC")
                 .map_err(|e| format!("verify_on_open audit scan: {e}"))?;
             for row in ast
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
                 .map_err(|e| format!("verify_on_open audit query: {e}"))?
             {
-                let (eid, next_state) = row.map_err(|e| format!("verify_on_open audit row: {e}"))?;
+                let (eid, next_state, a_irrev) =
+                    row.map_err(|e| format!("verify_on_open audit row: {e}"))?;
                 audited_effects.insert(eid.clone());
                 if next_state == ARGS_ERASED_AUDIT_STATE {
-                    erased_effects.insert(eid);
+                    erased_effects.insert(eid.clone());
+                } else {
+                    latest_state_by_effect.insert(eid.clone(), next_state);
+                }
+                if let Some(prev_irrev) = irrev_by_effect.insert(eid.clone(), a_irrev) {
+                    if prev_irrev != a_irrev {
+                        return Err(format!(
+                            "verify_on_open: inconsistent irreversible audit flag for {eid}"
+                        ));
+                    }
                 }
             }
         }
         let mut rows_checked = 0usize;
         let mut st = self
             .conn
-            .prepare("SELECT effect_id, args_json, args_sha256, args_salt, args_erased FROM effect_queue ORDER BY created_at ASC")
+            .prepare("SELECT effect_id, state, irreversible, args_json, args_sha256, args_salt, args_erased FROM effect_queue ORDER BY created_at ASC")
             .map_err(|e| format!("verify_on_open prepare: {e}"))?;
-        type QueueVerifyRow = (String, String, String, String, i64);
+        type QueueVerifyRow = (String, String, i64, String, String, String, i64);
         let rows: Vec<QueueVerifyRow> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
             .map_err(|e| format!("verify_on_open query: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("verify_on_open row: {e}"))?;
-        for (eid, args_json, stored_sha, args_salt, args_erased) in &rows {
+        for (eid, state, irrev, args_json, stored_sha, args_salt, args_erased) in &rows {
             rows_checked += 1;
             if !audited_effects.contains(eid) {
                 return Err(format!("verify_on_open: unaudited effect_queue row {eid}"));
+            }
+            if latest_state_by_effect.get(eid).map(String::as_str) != Some(state.as_str()) {
+                return Err(format!(
+                    "verify_on_open: effect_queue state mismatch for {eid} (got {state}, expected {:?})",
+                    latest_state_by_effect.get(eid)
+                ));
+            }
+            if !matches!(*irrev, 0 | 1) || irrev_by_effect.get(eid) != Some(irrev) {
+                return Err(format!(
+                    "verify_on_open: effect_queue irreversible mismatch for {eid}"
+                ));
             }
             if *args_erased != 0 {
                 if !args_json.is_empty() || !args_salt.is_empty() || !erased_effects.contains(eid) {
                     return Err(format!("verify_on_open: invalid args erasure state for {eid}"));
                 }
+            } else if erased_effects.contains(eid) {
+                return Err(format!(
+                    "verify_on_open: effect {eid} has ArgsErased receipt but args_erased=0"
+                ));
             } else if args_salt.is_empty()
                 || compute_args_commitment(args_salt, args_json) != *stored_sha
             {
@@ -2719,12 +2960,15 @@ mod ops_tests {
     #[test]
     fn atk02_audit_hash_length_prefixed_and_binds_action_and_args() {
         // Unambiguous length-prefixed framing prevents pipe-delimiter collisions.
-        let h1 = compute_audit_hash("GENESIS", "e1", "a|b", "sha", "NONE", "Proposed", "c", 10);
-        let h2 = compute_audit_hash("GENESIS", "e1", "a", "b|sha", "NONE", "Proposed", "c", 10);
+        let h1 = compute_audit_hash("GENESIS", "e1", "a|b", false, "sha", "NONE", "Proposed", "c", 10);
+        let h2 = compute_audit_hash("GENESIS", "e1", "a", false, "b|sha", "NONE", "Proposed", "c", 10);
         assert_ne!(h1, h2);
-        let h3 = compute_audit_hash("GENESIS", "e1", "act", "sha", "NONE", "Proposed|x", "y", 10);
-        let h4 = compute_audit_hash("GENESIS", "e1", "act", "sha", "NONE", "Proposed", "x|y", 10);
+        let h3 = compute_audit_hash("GENESIS", "e1", "act", false, "sha", "NONE", "Proposed|x", "y", 10);
+        let h4 = compute_audit_hash("GENESIS", "e1", "act", false, "sha", "NONE", "Proposed", "x|y", 10);
         assert_ne!(h3, h4);
+        let h5 = compute_audit_hash("GENESIS", "e1", "act", true, "sha", "NONE", "Proposed", "c", 10);
+        let h6 = compute_audit_hash("GENESIS", "e1", "act", false, "sha", "NONE", "Proposed", "c", 10);
+        assert_ne!(h5, h6);
 
         let dir = std::env::temp_dir().join(format!("smk_atk02_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2990,6 +3234,276 @@ mod ops_tests {
         let reopened = OpsStore::open(&ops_path).unwrap();
         assert!(reopened.verify_chain().unwrap().intact);
         assert!(reopened.verify_on_open().unwrap().chain_verified);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_wal_crash_recovery_reserved_op_and_sidecar_guards() {
+        let dir = std::env::temp_dir().join(format!("smk_p1_wal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+
+        // P2 #1: verify_wal_journal acquires/creates wal.lock even before first append.
+        assert!(!wal_lock_path(&dir).exists());
+        assert!(verify_wal_journal(&dir).unwrap().intact);
+        assert!(wal_lock_path(&dir).exists());
+
+        // P1 #2: append_wal_events rejects reserved erase_payload op without writing WAL.
+        let bad_op_item = WalWriteItem {
+            op: ERASE_WAL_OP.into(),
+            doc_id: "bad".into(),
+            rel_path: "notes/bad.md".into(),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: "Bad".into(),
+            stage: "verified".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: "nope".into(),
+            tags: vec![],
+            links: vec![],
+        };
+        let err = append_wal_events(&dir, &[bad_op_item]).unwrap_err();
+        assert!(err.contains("wal_reserved_op_disallowed"));
+        assert_eq!(verify_wal_journal(&dir).unwrap().entries, 0);
+
+        // Append two valid items.
+        let secret_a = "CRASH_PENDING_ERASE_A_111";
+        let secret_b = "CRASH_PENDING_ERASE_B_222";
+        let mk = |doc_id: &str, body: &str| WalWriteItem {
+            op: "upsert".into(),
+            doc_id: doc_id.into(),
+            rel_path: format!("notes/{doc_id}.md"),
+            parent_dir: "notes".into(),
+            depth: 1,
+            title: format!("Title {doc_id}"),
+            stage: "verified".into(),
+            trust: "T".into(),
+            privacy_class: "Zone0".into(),
+            body_text: body.into(),
+            tags: vec![],
+            links: vec![],
+        };
+        append_wal_events(&dir, &[mk("keep", "Keep me alpha."), mk("ea", secret_a), mk("eb", secret_b)]).unwrap();
+
+        // Helper to simulate crash right after fullfsync of erase_payload receipt in events.jsonl.
+        let append_receipt_only = |target_seq: u64, actor_reason: &str| {
+            let jpath = journal_file_path(&dir);
+            let lines: Vec<WalEvent> = fs::read_to_string(&jpath)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let target = lines.iter().find(|e| e.seq == target_seq).unwrap().clone();
+            let last = lines.last().unwrap().clone();
+            let blob_id = target.body_blob_id.clone().unwrap();
+            let seq = last.seq + 1;
+            let payload_sha256 = compute_erasure_payload_commitment(
+                target_seq,
+                &blob_id,
+                &target.body_commitment,
+                actor_reason,
+            );
+            let event_hash = compute_wal_event_hash(
+                &last.event_hash,
+                seq,
+                ERASE_WAL_OP,
+                &target.doc_id,
+                &target.rel_path,
+                &payload_sha256,
+            );
+            let ev = WalEvent {
+                seq,
+                ts_utc: now_iso8601(),
+                op: ERASE_WAL_OP.into(),
+                doc_id: target.doc_id,
+                rel_path: target.rel_path,
+                parent_dir: target.parent_dir,
+                depth: target.depth,
+                title: "[ERASED]".into(),
+                stage: target.stage,
+                trust: target.trust,
+                privacy_class: target.privacy_class,
+                body_text: String::new(),
+                body_commitment: target.body_commitment,
+                body_blob_id: None,
+                payload_erased: true,
+                erased_target_seq: Some(target_seq),
+                erased_blob_id: Some(blob_id),
+                erasure_reason: Some(actor_reason.into()),
+                tags: Vec::new(),
+                links: Vec::new(),
+                payload_sha256,
+                prev_hash: last.event_hash,
+                event_hash,
+            };
+            let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
+            serde_json::to_writer(&mut f, &ev).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.sync_all().unwrap();
+        };
+
+        // P1 #1a: Crash after receipt for seq 2 -> verify/replay/append MUST fail closed,
+        // then complete_pending_wal_erasures recovers cleanly.
+        append_receipt_only(2, "admin:crash_a");
+        let v_bad = verify_wal_journal(&dir).unwrap();
+        assert!(!v_bad.intact);
+        assert!(v_bad.error.unwrap_or_default().contains("erased detached blob still present"));
+        assert!(replay_wal_to_index(&dir).is_err());
+        assert!(append_wal_events(&dir, &[mk("blocked", "Should fail")]).is_err());
+        assert_eq!(complete_pending_wal_erasures(&dir).unwrap(), 1);
+        assert!(verify_wal_journal(&dir).unwrap().intact);
+        let blobs_raw = fs::read(wal_blobs_db_path(&dir)).unwrap();
+        assert!(!String::from_utf8_lossy(&blobs_raw).contains(secret_a));
+
+        // P1 #1b: Crash after receipt for seq 3 -> re-running erase_wal_payload is idempotent.
+        append_receipt_only(3, "admin:crash_b");
+        assert!(!verify_wal_journal(&dir).unwrap().intact);
+        let recovered = erase_wal_payload(&dir, 3, "crash_b", "admin").unwrap();
+        assert_eq!(recovered.erased_target_seq, Some(3));
+        assert!(verify_wal_journal(&dir).unwrap().intact);
+        let blobs_raw = fs::read(wal_blobs_db_path(&dir)).unwrap();
+        assert!(!String::from_utf8_lossy(&blobs_raw).contains(secret_b));
+        // Once blob is already gone, repeat erase returns wal_payload_already_erased.
+        let dup_err = erase_wal_payload(&dir, 3, "repeat", "admin").unwrap_err();
+        assert!(dup_err.contains("wal_payload_already_erased"));
+
+        // P2 #2: -journal symlink on blobs.sqlite fails closed.
+        let bjournal = PathBuf::from(format!("{}-journal", wal_blobs_db_path(&dir).display()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("nowhere"), &bjournal).unwrap();
+        assert!(verify_wal_journal(&dir).is_err());
+        let _ = fs::remove_file(&bjournal);
+
+        // complete_pending_wal_erasures still fails closed on real blob tampering.
+        let bpath = wal_blobs_db_path(&dir);
+        {
+            let conn = Connection::open(&bpath).unwrap();
+            conn.execute(
+                "UPDATE wal_payload_blobs SET body_text = 'tampered' WHERE seq = 1",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(complete_pending_wal_erasures(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_ops_reverse_erasure_state_irrev_and_busy_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("smk_p1_ops_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::vault::init_vault_layout(&dir).unwrap();
+        let db_path = ops_db_path(&dir);
+        let mut ops = OpsStore::open(&db_path).unwrap();
+
+        let args_json = r#"{"secret":"P1_OPS_MARKER_42"}"#;
+        ops.propose_effect("eff_p1", "idem_p1", "email.send_external", true, args_json, "agent")
+            .unwrap();
+
+        // P1 #5a: Direct flip of state Proposed -> Approved fails verify_chain & verify_on_open.
+        ops.flush().unwrap();
+        drop(ops);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET state = 'Approved' WHERE effect_id = 'eff_p1'",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_on_open().is_err());
+        drop(reopened);
+
+        // P1 #5b: Restore state, flip irreversible 1 -> 0 in effect_queue only.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET state = 'Proposed', irreversible = 0 WHERE effect_id = 'eff_p1'",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_on_open().is_err());
+        drop(reopened);
+
+        // P1 #5c: Flip irreversible 1 -> 0 in BOTH effect_queue and effect_audit_log -> hash mismatch.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_audit_log SET irreversible = 0 WHERE effect_id = 'eff_p1'",
+                [],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_on_open().is_err());
+        drop(reopened);
+
+        // Restore irreversible=1 and capture original salt & sha for P1 #3.
+        let (orig_salt, orig_sha): (String, String) = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET irreversible = 1 WHERE effect_id = 'eff_p1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE effect_audit_log SET irreversible = 1 WHERE effect_id = 'eff_p1'",
+                [],
+            )
+            .unwrap();
+            conn.query_row(
+                "SELECT args_salt, args_sha256 FROM effect_queue WHERE effect_id = 'eff_p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        let mut ops = OpsStore::open(&db_path).unwrap();
+        assert!(ops.verify_on_open().unwrap().chain_verified);
+        ops.cancel_effect("eff_p1", "denied", "reviewer").unwrap();
+
+        // P1 #4: Holding an open reader transaction causes wal_checkpoint(TRUNCATE) to return busy=1,
+        // and erase_effect_args MUST return Err instead of silently returning Ok(()).
+        {
+            let reader = Connection::open(&db_path).unwrap();
+            reader.execute_batch("BEGIN; SELECT COUNT(*) FROM effect_queue;").unwrap();
+            let busy_err = ops
+                .erase_effect_args("eff_p1", "gdpr_art17", "admin")
+                .unwrap_err();
+            assert!(
+                busy_err.contains("wal_checkpoint_incomplete"),
+                "expected wal_checkpoint_incomplete, got {busy_err}"
+            );
+            reader.execute_batch("ROLLBACK;").unwrap();
+        }
+        strict_wal_checkpoint_truncate(&ops.conn, "test cleanup").unwrap();
+        assert!(ops.verify_on_open().unwrap().chain_verified);
+        drop(ops);
+
+        // P1 #3: Reverse erasure check: restore args_json, args_salt, and args_erased=0 while
+        // ArgsErased receipt remains -> verify_chain & verify_on_open MUST fail closed.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE effect_queue SET args_json = ?1, args_salt = ?2, args_sha256 = ?3, args_erased = 0 WHERE effect_id = 'eff_p1'",
+                params![args_json, orig_salt, orig_sha],
+            )
+            .unwrap();
+        }
+        let reopened = OpsStore::open(&db_path).unwrap();
+        assert!(!reopened.verify_chain().unwrap().intact);
+        assert!(reopened.verify_audit_chain().is_err());
+        assert!(reopened.verify_on_open().is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
